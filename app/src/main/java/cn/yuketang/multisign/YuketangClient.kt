@@ -18,7 +18,7 @@ import java.util.concurrent.TimeUnit
 
 data class LogoutResult(val ended: Boolean, val message: String)
 
-class YuketangClient internal constructor(private val client: OkHttpClient) {
+class YuketangClient internal constructor(httpClient: OkHttpClient) {
     constructor() : this(OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
@@ -26,6 +26,9 @@ class YuketangClient internal constructor(private val client: OkHttpClient) {
         .callTimeout(30, TimeUnit.SECONDS)
         .build())
 
+    private val client = httpClient.newBuilder()
+        .addNetworkInterceptor { chain -> chain.proceed(chain.request().restrictRegionCookies()) }
+        .build()
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
     private val browserUserAgent =
         "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 " +
@@ -66,7 +69,7 @@ class YuketangClient internal constructor(private val client: OkHttpClient) {
         if (response.status in 500..599) {
             return LoginResult(
                 false,
-                "${response.passwordFailureAt("提交密码登录请求")}。这不能判断密码是否正确，可改用扫码登录。",
+                "${response.passwordFailureAt("提交密码登录请求")}。可改用应用内网页登录或扫码登录。",
                 needsQr = true
             )
         }
@@ -75,7 +78,7 @@ class YuketangClient internal constructor(private val client: OkHttpClient) {
             val code = readCode(json)
             val needsQr = containsVerificationHint(response.message) || code == 50201 || code == 50202
             val failure = response.passwordFailureAt("提交密码登录请求")
-            val hint = if (needsQr) "。可在官方登录页完成验证，或改用扫码登录。" else ""
+            val hint = if (needsQr) "。可改用应用内网页登录或扫码登录。" else ""
             return LoginResult(false, failure + hint, needsQr = needsQr)
         }
 
@@ -132,29 +135,54 @@ class YuketangClient internal constructor(private val client: OkHttpClient) {
 
     suspend fun validateSession(account: Account): ValidationResult = validateSession(account.region, account.session)
 
-    private suspend fun validateSession(region: Region, session: Session): ValidationResult {
+    internal suspend fun verifyEmbeddedWebLogin(region: Region, cookieHeader: String, expectedId: String): LoginResult {
+        val candidate = webSessionCandidate(cookieHeader)
+            ?: return LoginResult(false, "还没有网页登录会话。请先在页面内完成登录和验证。")
+        val validation = validateSession(region, candidate, requireProfile = true)
+        val verified = validation.session
+        if (!validation.valid || verified == null) {
+            return LoginResult(false, "未能确认网页登录：${validation.message}")
+        }
+        if (expectedId.isNotBlank() && verified.userId != expectedId) {
+            return LoginResult(false, "无法确认网页登录的是原账号，未替换旧会话。请用匹配的账号或扫码补登。")
+        }
+        val session = webSessionCandidate(verified.cookies, verified.savedAt)?.copy(userId = verified.userId)
+            ?: return LoginResult(false, "网站未返回可保存的会话")
+        return LoginResult(true, "网页登录成功", validation.displayName, session)
+    }
+
+    private suspend fun validateSession(region: Region, session: Session, requireProfile: Boolean = false): ValidationResult {
         if (!session.hasSession) {
             return ValidationResult(false, true, "没有保存的 session")
         }
-        val first = getJson(region, "/v2/api/web/userinfo", session.cookies, httpClient = loginClient)
+        val first = getJson(region, WEB_PROFILE_PATH, session.cookies, httpClient = loginClient)
         if (isDefinitelyInvalidSession(first)) {
             return ValidationResult(false, true, "登录已失效")
         }
-        if (first.ok && readCode(first.json) == 0) {
-            return validSession(first, session)
-        }
+        val profile = validProfile(first, session, requireProfile)
+        if (profile != null && (!requireProfile || !profile.session?.userId.isNullOrBlank())) return profile
         if (first.status == 0 || first.status == 429 || first.status in 500..599) {
             return ValidationResult(false, false, first.failureAt("检查登录态"))
         }
 
-        val fallback = getJson(region, "/api/v3/user/basic-info", session.cookies, httpClient = loginClient)
+        val fallbackSession = profile?.session ?: session
+        val fallback = getJson(region, "/api/v3/user/basic-info", fallbackSession.cookies, httpClient = loginClient)
         if (isDefinitelyInvalidSession(fallback)) {
-            return ValidationResult(false, true, "登录已失效")
+            return profile ?: ValidationResult(false, true, "登录已失效")
         }
-        if (fallback.ok && readCode(fallback.json) == 0) {
-            return validSession(fallback, session)
-        }
-        return ValidationResult(false, false, fallback.failureAt("检查登录态"))
+        val complete = validProfile(fallback, fallbackSession, requireProfile)
+        return complete?.copy(displayName = profile?.displayName.orEmpty().ifBlank { complete.displayName })
+            ?: profile ?: ValidationResult(false, false, fallback.failureAt("检查登录态"))
+    }
+
+    private fun validProfile(response: ApiResult, session: Session, requireProfile: Boolean): ValidationResult? {
+        if (!response.ok || readCode(response.json) != 0) return null
+        val validated = validSession(response, session)
+        if (!requireProfile) return validated
+        val name = findName(response.json?.opt("data")).orEmpty()
+        return if (name.isNotBlank() || !validated.session?.userId.isNullOrBlank()) {
+            validated.copy(displayName = name)
+        } else null
     }
 
     private fun validSession(response: ApiResult, session: Session): ValidationResult {
@@ -402,6 +430,7 @@ class YuketangClient internal constructor(private val client: OkHttpClient) {
         }
         val request = Request.Builder()
             .url(url)
+            .tag(Region::class.java, region)
             .headers(baseHeaders(cookies, "${base(region)}/web"))
             .get()
             .build()
@@ -431,6 +460,7 @@ class YuketangClient internal constructor(private val client: OkHttpClient) {
     ): ApiResult {
         val request = Request.Builder()
             .url(base(region) + path)
+            .tag(Region::class.java, region)
             .headers(baseHeaders(cookies, referer))
             .get()
             .build()
@@ -448,6 +478,7 @@ class YuketangClient internal constructor(private val client: OkHttpClient) {
     ): ApiResult {
         val request = Request.Builder()
             .url(base(region) + path)
+            .tag(Region::class.java, region)
             .headers(baseHeaders(cookies, referer, userAgent))
             .post(body.toString().toRequestBody(jsonMedia))
             .build()

@@ -28,6 +28,7 @@ data class UiState(
     val statusMessage: String = "",
     val results: List<AccountResult> = emptyList(),
     val qrLogin: QrLoginState? = null,
+    val webLogin: WebLoginState? = null,
     val accountWritePending: Boolean = false,
     val accountEditError: String = ""
 )
@@ -309,6 +310,56 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun beginWebLogin(region: Region, accountId: String? = null) {
+        if (networkBusy()) return
+        val account = _state.value.accounts.firstOrNull { it.id == accountId && it.region == region }
+        if (accountId != null && account == null) return
+        _state.update {
+            it.copy(busy = true, webLogin = WebLoginState(region, accountId, account?.title ?: region.label))
+        }
+    }
+
+    fun saveWebLogin(attemptId: String, cookieHeader: String) {
+        val attempt = _state.value.webLogin?.takeIf { it.attemptId == attemptId && !it.verifying } ?: return
+        val account = _state.value.accounts.firstOrNull { it.id == attempt.accountId && it.region == attempt.region }
+        if (attempt.accountId != null && account == null) {
+            cancelWebLogin()
+            showStatus("这个账号已删除，未保存会话")
+            return
+        }
+        _state.update { it.copy(webLogin = attempt.copy(status = "正在校验会话…", verifying = true, error = false)) }
+        viewModelScope.launch {
+            try {
+                val login = client.verifyEmbeddedWebLogin(attempt.region, cookieHeader, account?.session?.userId.orEmpty())
+                if (!login.success) {
+                    webLoginFailed(attempt, login.message)
+                    return@launch
+                }
+                val saved = saveAuthenticatedAccount(attempt.region, account, login, "网页登录成功，会话已保存")
+                if (saved == null) {
+                    webLoginFailed(attempt, "未能保存会话，请重试")
+                    return@launch
+                }
+                _state.update {
+                    it.copy(webLogin = null, busy = false, statusMessage = "${saved.title}：${saved.stateMessage}")
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                webLoginFailed(attempt, "会话校验或保存失败，请重试")
+            }
+        }
+    }
+
+    fun cancelWebLogin() {
+        val login = _state.value.webLogin ?: return
+        if (!login.verifying) _state.update { it.copy(webLogin = null, busy = false) }
+    }
+
+    private fun webLoginFailed(attempt: WebLoginState, message: String) {
+        _state.update { it.copy(webLogin = attempt.copy(status = message, verifying = false, error = true)) }
+    }
+
     fun beginQrLogin(accountId: String) {
         val account = _state.value.accounts.firstOrNull { it.id == accountId } ?: return
         startQrLogin(account.region, account)
@@ -398,24 +449,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         _state.update { it.copy(qrLogin = it.qrLogin?.copy(status = "正在加密保存会话…", saving = true)) }
+        val saved = saveAuthenticatedAccount(region, account, login, "扫码登录成功，会话已保存") ?: return
+        showStatus("${saved.title}：${saved.stateMessage}")
+    }
+
+    private suspend fun saveAuthenticatedAccount(
+        region: Region,
+        account: Account?,
+        login: LoginResult,
+        message: String
+    ): Account? {
+        val session = login.session ?: return null
         val entry = account ?: Account(region = region, identifier = "")
         val updated = entry.copy(
             profileName = login.displayName.ifBlank { entry.profileName },
             session = session,
             state = SessionState.VALID,
             loginPaused = false,
-            stateMessage = "扫码登录成功，会话已保存",
+            stateMessage = message,
             lastCheckedAt = System.currentTimeMillis()
         )
-        val saved = if (account == null) {
-            saveQrAddedAccount(updated)
+        return if (account == null) {
+            saveAuthenticatedAddedAccount(updated)
         } else {
             persistNetworkResults(listOf(updated))?.singleOrNull()
-        } ?: return
-        showStatus("${saved.title}：${saved.stateMessage}")
+        }
     }
 
-    private suspend fun saveQrAddedAccount(account: Account): Account? {
+    private suspend fun saveAuthenticatedAddedAccount(account: Account): Account? {
         var savedId = account.id
         if (!persistAccounts { accounts ->
                 val known = accounts.firstOrNull {
@@ -433,7 +494,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 session = account.session,
                                 loginPaused = false,
                                 state = SessionState.VALID,
-                                stateMessage = "该账号已在列表中，已更新扫码会话",
+                                stateMessage = "该账号已在列表中，已更新会话",
                                 lastCheckedAt = account.lastCheckedAt
                             )
                         } else it

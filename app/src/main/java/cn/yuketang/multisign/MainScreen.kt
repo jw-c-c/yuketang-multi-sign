@@ -49,7 +49,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -68,7 +67,7 @@ private val Ink = Color(0xFF17202B)
 private val Muted = Color(0xFF64748B)
 private val Paper = Color(0xFFF5F8FB)
 
-private enum class AccountAction { ADD, ADD_PASSWORD, ADD_QR, EDIT, RELOGIN, RELOGIN_PASSWORD, LOGOUT, DELETE }
+private enum class AccountAction { ADD, ADD_WEB, ADD_PASSWORD, ADD_QR, EDIT, RELOGIN, RELOGIN_PASSWORD, LOGOUT, DELETE }
 private data class AccountDialog(val action: AccountAction, val accountId: String? = null)
 private enum class EditorMode { ADD, EDIT, RELOGIN }
 
@@ -242,13 +241,22 @@ fun MainScreen(state: UiState, viewModel: MainViewModel) {
     when (selected?.action) {
         AccountAction.ADD -> LoginMethodDialog(
             title = "添加账号",
-            passwordLabel = "手动输入账号密码",
+            passwordLabel = "账号密码登录（应用内）",
             qrLabel = "扫码登录",
             enabled = !operationsBusy,
-            onPassword = { dialog = AccountDialog(AccountAction.ADD_PASSWORD) },
+            onPassword = { dialog = AccountDialog(AccountAction.ADD_WEB) },
             onQr = { dialog = AccountDialog(AccountAction.ADD_QR) },
             onDismiss = dismiss
         )
+        AccountAction.ADD_WEB -> LoginRegionDialog(
+            title = "账号密码登录 · 选择区域",
+            onDismiss = dismiss,
+            enabled = !operationsBusy,
+            onDirect = { dialog = AccountDialog(AccountAction.ADD_PASSWORD) }
+        ) { region ->
+            dismiss()
+            viewModel.beginWebLogin(region)
+        }
         AccountAction.ADD_PASSWORD -> AccountEditorDialog(
             existing = null,
             mode = EditorMode.ADD,
@@ -257,7 +265,7 @@ fun MainScreen(state: UiState, viewModel: MainViewModel) {
             onDismiss = dismiss,
             onSave = { entry -> viewModel.addAccount(entry) { dismiss(); viewModel.loginOne(entry.id) } }
         )
-        AccountAction.ADD_QR -> QrRegionDialog(onDismiss = dismiss, enabled = !operationsBusy) { region ->
+        AccountAction.ADD_QR -> LoginRegionDialog("扫码登录 · 选择区域", dismiss, !operationsBusy) { region ->
             dismiss()
             viewModel.beginQrAdd(region)
         }
@@ -274,11 +282,12 @@ fun MainScreen(state: UiState, viewModel: MainViewModel) {
         AccountAction.RELOGIN -> if (account != null) {
             LoginMethodDialog(
                 title = "补登 · ${account.title}",
-                passwordLabel = "输入新账密",
+                passwordLabel = "输入新账密（应用内）",
                 qrLabel = "扫码补登",
                 enabled = !operationsBusy,
                 onSaved = if (account.hasSavedCredentials) ({ dismiss(); viewModel.loginOne(account.id) }) else null,
-                onPassword = { dialog = AccountDialog(AccountAction.RELOGIN_PASSWORD, account.id) },
+                onPassword = { dismiss(); viewModel.beginWebLogin(account.region, account.id) },
+                onDirect = { dialog = AccountDialog(AccountAction.RELOGIN_PASSWORD, account.id) },
                 onQr = { dismiss(); viewModel.beginQrLogin(account.id) },
                 onDismiss = dismiss
             )
@@ -335,6 +344,9 @@ fun MainScreen(state: UiState, viewModel: MainViewModel) {
     state.qrLogin?.let { qr ->
         QrLoginDialog(qr = qr, onCancel = viewModel::cancelQrLogin)
     }
+    state.webLogin?.let { web ->
+        OfficialWebLoginDialog(web, onSave = viewModel::saveWebLogin, onCancel = viewModel::cancelWebLogin)
+    }
 }
 
 @Composable
@@ -346,7 +358,8 @@ private fun LoginMethodDialog(
     onPassword: () -> Unit,
     onQr: () -> Unit,
     onDismiss: () -> Unit,
-    onSaved: (() -> Unit)? = null
+    onSaved: (() -> Unit)? = null,
+    onDirect: (() -> Unit)? = null
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -362,6 +375,9 @@ private fun LoginMethodDialog(
                     Text(passwordLabel)
                 }
                 Button(onClick = onQr, modifier = Modifier.fillMaxWidth(), enabled = enabled) { Text(qrLabel) }
+                if (onDirect != null) {
+                    TextButton(onClick = onDirect, enabled = enabled) { Text("尝试直登并保存新账密") }
+                }
             }
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text("取消") } }
@@ -369,10 +385,16 @@ private fun LoginMethodDialog(
 }
 
 @Composable
-private fun QrRegionDialog(onDismiss: () -> Unit, enabled: Boolean, onSelect: (Region) -> Unit) {
+private fun LoginRegionDialog(
+    title: String,
+    onDismiss: () -> Unit,
+    enabled: Boolean,
+    onDirect: (() -> Unit)? = null,
+    onSelect: (Region) -> Unit
+) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("扫码登录 · 选择区域") },
+        title = { Text(title) },
         text = {
             Column(
                 modifier = Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState()),
@@ -382,6 +404,9 @@ private fun QrRegionDialog(onDismiss: () -> Unit, enabled: Boolean, onSelect: (R
                     OutlinedButton(onClick = { onSelect(region) }, modifier = Modifier.fillMaxWidth(), enabled = enabled) {
                         Text(region.label)
                     }
+                }
+                if (onDirect != null) {
+                    TextButton(onClick = onDirect, enabled = enabled) { Text("手动保存账密并尝试直登") }
                 }
             }
         },
@@ -652,8 +677,6 @@ private fun AccountEditorDialog(
     var region by remember(existing?.id) { mutableStateOf(existing?.region ?: Region.STANDARD) }
     var showPassword by remember(existing?.id) { mutableStateOf(false) }
     var clearPassword by remember(existing?.id) { mutableStateOf(false) }
-    var officialLoginUnavailable by remember(region) { mutableStateOf(false) }
-    val uriHandler = LocalUriHandler.current
     val sameIdentity = existing != null && identifier.trim() == existing.identifier && region == existing.region
     val storedPassword = if (mode == EditorMode.EDIT && sameIdentity) existing?.password.orEmpty() else ""
     val canSubmit = when (mode) {
@@ -757,23 +780,6 @@ private fun AccountEditorDialog(
                     color = Muted,
                     fontSize = 12.sp
                 )
-                if (mode != EditorMode.EDIT) {
-                    TextButton(
-                        onClick = {
-                            officialLoginUnavailable = try {
-                                uriHandler.openUri("https://${region.host}/web")
-                                false
-                            } catch (_: IllegalArgumentException) {
-                                true
-                            }
-                        },
-                        enabled = !saving
-                    ) { Text("打开本区域的官方登录页") }
-                    Text("验证码由官方页面处理。网页登录不会把账号导入本应用。", color = Muted, fontSize = 12.sp)
-                    if (officialLoginUnavailable) {
-                        Text("无法打开浏览器。请使用扫码登录。", color = MaterialTheme.colorScheme.error)
-                    }
-                }
                 if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error)
             }
         },
@@ -794,8 +800,8 @@ private fun AccountEditorDialog(
             ) {
                 Text(when {
                     saving -> "正在保存…"
-                    mode == EditorMode.ADD -> "保存并登录"
-                    mode == EditorMode.RELOGIN -> "登录并更新"
+                    mode == EditorMode.ADD -> "保存并尝试直登"
+                    mode == EditorMode.RELOGIN -> "尝试直登并更新"
                     else -> "保存"
                 })
             }
