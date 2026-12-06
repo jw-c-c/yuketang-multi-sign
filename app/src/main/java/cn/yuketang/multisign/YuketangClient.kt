@@ -16,6 +16,8 @@ import org.json.JSONObject
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
+data class LogoutResult(val ended: Boolean, val message: String)
+
 class YuketangClient internal constructor(private val client: OkHttpClient) {
     constructor() : this(OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -29,7 +31,7 @@ class YuketangClient internal constructor(private val client: OkHttpClient) {
         "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
-    // Never forward a password or a QR exchange credential via an HTTP redirect.
+    // Never forward authentication credentials via an HTTP redirect.
     private val loginClient = client.newBuilder().followRedirects(false).build()
 
     private val longPollClient = loginClient.newBuilder()
@@ -56,23 +58,21 @@ class YuketangClient internal constructor(private val client: OkHttpClient) {
         val response = postJson(account.region, "/api/v3/user/login/app", body, "", httpClient = loginClient)
         val json = response.json
         if (response.status == 0) {
-            return LoginResult(false, response.message, needsQr = false)
+            return LoginResult(false, response.failureAt("提交密码登录请求"))
         }
         if (response.status in 500..599) {
             return LoginResult(
                 false,
-                "密码登录接口返回 HTTP ${response.status}，无法判断密码是否正确。请确认区域，或尝试扫码补登。",
+                "${response.passwordFailureAt("提交密码登录请求")}。这不能判断密码是否正确，可改用扫码登录。",
                 needsQr = true
             )
         }
 
-        val success = response.ok && isBusinessSuccess(json)
-        if (!success) {
-            val message = response.message.ifBlank { "账号或密码登录失败" }
-            val code = readCode(json)
-            val needsQr = containsVerificationHint(message) ||
-                (code != null && code in setOf(50201, 50202))
-            return LoginResult(false, message, needsQr = needsQr)
+        if (!response.ok || !isBusinessSuccess(json)) {
+            val needsQr = containsVerificationHint(response.message) || readCode(json) in setOf(50201, 50202)
+            val failure = response.passwordFailureAt("提交密码登录请求")
+            val hint = if (needsQr) "。可在官方登录页完成验证，或改用扫码登录。" else ""
+            return LoginResult(false, failure + hint, needsQr = needsQr)
         }
 
         var cookies = mergeCookies("", response.cookies)
@@ -88,7 +88,7 @@ class YuketangClient internal constructor(private val client: OkHttpClient) {
             if (exchange.isLoginExchangeResponse()) {
                 cookies = exchange.cookies.orEmpty()
             } else {
-                return LoginResult(false, exchange.failureAt("建立密码登录会话"), needsQr = true)
+                return LoginResult(false, exchange.passwordFailureAt("建立密码登录会话"), needsQr = true)
             }
         }
 
@@ -97,13 +97,33 @@ class YuketangClient internal constructor(private val client: OkHttpClient) {
             return LoginResult(false, "密码已确认，但服务器未返回可用会话。请尝试扫码补登。", needsQr = true)
         }
 
-        val name = fetchDisplayName(account.region, cookies)
+        val validation = validateSession(account.region, session)
+        val verifiedSession = validation.session
+        if (!validation.valid || verifiedSession == null) {
+            return LoginResult(false, "密码登录会话未通过校验：${validation.message}", needsQr = true)
+        }
         return LoginResult(
             success = true,
             message = "密码登录成功",
-            displayName = name,
-            session = session
+            displayName = validation.displayName,
+            session = verifiedSession
         )
+    }
+
+    suspend fun logoutCurrentSession(account: Account): LogoutResult {
+        val session = account.session
+        if (!session.hasSession) return LogoutResult(true, "没有当前登录会话")
+
+        val response = getJson(account.region, "/pc/web_logout", session.cookies, httpClient = loginClient)
+        val acknowledged = response.ok && response.json?.opt("success") == true
+
+        // The logout response (including any Set-Cookie) does not prove revocation.
+        val validation = validateSession(account.region, session)
+        return when {
+            validation.invalid -> LogoutResult(true, if (acknowledged) "已退出当前会话" else "当前会话已失效")
+            validation.valid -> LogoutResult(false, "当前会话仍然有效")
+            else -> LogoutResult(false, "无法确认退出：${validation.message}")
+        }
     }
 
     suspend fun validateSession(account: Account): ValidationResult = validateSession(account.region, account.session)
@@ -113,24 +133,21 @@ class YuketangClient internal constructor(private val client: OkHttpClient) {
             return ValidationResult(false, true, "没有保存的 session")
         }
         val first = getJson(region, "/v2/api/web/userinfo", session.cookies, httpClient = loginClient)
-        if (first.status == 0 || first.status in 500..599) {
-            return ValidationResult(false, false, first.failureAt("检查登录态"))
+        if (isDefinitelyInvalidSession(first)) {
+            return ValidationResult(false, true, "登录已失效")
         }
-        if (isInvalidResponse(first)) {
-            return ValidationResult(false, true, authErrorMessage(first))
-        }
-        if (first.ok && isBusinessSuccess(first.json)) {
+        if (first.ok && readCode(first.json) == 0) {
             return validSession(first, session)
+        }
+        if (first.status == 0 || first.status == 429 || first.status in 500..599) {
+            return ValidationResult(false, false, first.failureAt("检查登录态"))
         }
 
         val fallback = getJson(region, "/api/v3/user/basic-info", session.cookies, httpClient = loginClient)
-        if (fallback.status == 0 || fallback.status in 500..599) {
-            return ValidationResult(false, false, fallback.failureAt("检查登录态"))
+        if (isDefinitelyInvalidSession(fallback)) {
+            return ValidationResult(false, true, "登录已失效")
         }
-        if (isInvalidResponse(fallback)) {
-            return ValidationResult(false, true, authErrorMessage(fallback))
-        }
-        if (fallback.ok && isBusinessSuccess(fallback.json)) {
+        if (fallback.ok && readCode(fallback.json) == 0) {
             return validSession(fallback, session)
         }
         return ValidationResult(false, false, fallback.failureAt("检查登录态"))
@@ -138,7 +155,10 @@ class YuketangClient internal constructor(private val client: OkHttpClient) {
 
     private fun validSession(response: ApiResult, session: Session): ValidationResult {
         val cookies = mergeCookies(session.cookies, response.cookies)
-        return ValidationResult(true, false, "登录有效", findName(response.json).orEmpty(), session.copy(cookies = cookies))
+        val userId = session.userId.ifBlank { findProfileUserId(response.json).orEmpty() }
+        return ValidationResult(
+            true, false, "登录有效", findName(response.json).orEmpty(), session.copy(cookies = cookies, userId = userId)
+        )
     }
 
     suspend fun requestQrTicket(region: Region): Result<QrTicket> {
@@ -398,13 +418,6 @@ class YuketangClient internal constructor(private val client: OkHttpClient) {
         return execute(request, loginClient)
     }
 
-    private suspend fun fetchDisplayName(region: Region, cookies: String): String {
-        val response = getJson(region, "/v2/api/web/userinfo", cookies)
-        if (response.ok) findName(response.json)?.let { return it }
-        val fallback = getJson(region, "/api/v3/user/basic-info", cookies)
-        return if (fallback.ok) findName(fallback.json).orEmpty() else ""
-    }
-
     private suspend fun getJson(
         region: Region,
         path: String,
@@ -515,6 +528,13 @@ private fun ApiResult.failureAt(step: String): String = when {
     else -> "$step 失败：未收到预期的成功响应"
 }
 
+private fun ApiResult.passwordFailureAt(step: String): String {
+    if (status == 0) return failureAt(step)
+    // Do not surface raw server text in case it includes sensitive request fields.
+    val code = readCode(json)?.takeIf { it != 0 }?.let { "，业务码 $it" }.orEmpty()
+    return "$step 失败（HTTP $status$code）"
+}
+
 private fun readCode(json: JSONObject?): Int? {
     if (json == null) return null
     for (key in listOf("code", "errcode", "errorcode", "errorCode")) {
@@ -557,20 +577,41 @@ private fun friendlyMessage(result: ApiResult): String {
     }
 }
 
-private fun isInvalidResponse(result: ApiResult): Boolean {
-    if (result.status == 401 || result.status == 403) return true
+private val invalidSessionCodes = setOf(401000, 401002, 50000, 10005)
+private val explicitSessionErrors = setOf("unauthenticated", "session not exists", "cookie has no sessionid")
+
+private fun isDefinitelyInvalidSession(result: ApiResult): Boolean {
+    if (result.status == 401) return true
+    if (result.json == null || result.status !in 200..499 || result.status in 300..399 || result.status == 429) {
+        return false
+    }
     val code = readCode(result.json)
-    if (code != null && code in setOf(401000, 401002, 50000, 10005)) return true
-    val message = result.message.lowercase()
-    return message.contains("unauthenticated") ||
-        message.contains("session not exists") ||
-        message.contains("cookie has no sessionid")
+    return (code != null && code in invalidSessionCodes) ||
+        result.message.trim().removeSuffix(".").lowercase() in explicitSessionErrors
 }
 
-private fun isUnauthenticated(result: ApiResult): Boolean = isInvalidResponse(result)
+private fun isUnauthenticated(result: ApiResult): Boolean {
+    if (result.status == 401 || result.status == 403) return true
+    val code = readCode(result.json)
+    if (code != null && code in invalidSessionCodes) return true
+    val message = result.message.lowercase()
+    return explicitSessionErrors.any { message.contains(it) }
+}
 
-private fun authErrorMessage(result: ApiResult): String =
-    if (result.message.isBlank()) "登录已失效" else friendlyMessage(result)
+private fun findProfileUserId(json: JSONObject?): String? {
+    val profile = json?.optJSONObject("data") ?: json?.optJSONArray("data")?.optJSONObject(0)
+    for (entry in listOfNotNull(profile, json)) {
+        for (key in listOf("UserID", "userId", "user_id")) {
+            val id = when (val value = entry.opt(key)) {
+                is String -> value.trim()
+                is Int, is Long -> value.toString()
+                else -> continue
+            }
+            if (id.isNotEmpty() && !id.equals("null", ignoreCase = true)) return id
+        }
+    }
+    return null
+}
 
 private fun findName(value: Any?): String? {
     return findString(

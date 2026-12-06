@@ -49,6 +49,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -66,6 +67,10 @@ private val Mint = Color(0xFFDDF5EF)
 private val Ink = Color(0xFF17202B)
 private val Muted = Color(0xFF64748B)
 private val Paper = Color(0xFFF5F8FB)
+
+private enum class AccountAction { ADD, ADD_PASSWORD, ADD_QR, EDIT, RELOGIN, RELOGIN_PASSWORD, LOGOUT, DELETE }
+private data class AccountDialog(val action: AccountAction, val accountId: String? = null)
+private enum class EditorMode { ADD, EDIT, RELOGIN }
 
 @Composable
 fun YuketangMultiTheme(content: @Composable () -> Unit) {
@@ -87,18 +92,20 @@ fun YuketangMultiTheme(content: @Composable () -> Unit) {
 
 @Composable
 fun MainScreen(state: UiState, viewModel: MainViewModel) {
-    var showAddDialog by remember { mutableStateOf(false) }
-    var editingAccountId by remember { mutableStateOf<String?>(null) }
-    var deletingAccountId by remember { mutableStateOf<String?>(null) }
+    var dialog by remember { mutableStateOf<AccountDialog?>(null) }
     var manualCode by remember { mutableStateOf("") }
     val operationsBusy = state.busy || state.accountWritePending
+    val needsRelogin = state.accounts.filter {
+        it.participatesInBatch && !it.session.hasSession &&
+            (it.state == SessionState.INVALID || it.state == SessionState.NEEDS_QR)
+    }
     val openAddAccount = {
         viewModel.clearAccountEditError()
-        showAddDialog = true
+        dialog = AccountDialog(AccountAction.ADD)
     }
 
     val scanner = rememberLauncherForActivityResult(ScanContract()) { result ->
-        result.contents?.takeIf { it.isNotBlank() }?.let(viewModel::scanAndCheckIn)
+        viewModel.handleCameraScan(result.contents)
     }
     val scanOptions = remember {
         ScanOptions().apply {
@@ -140,12 +147,28 @@ fun MainScreen(state: UiState, viewModel: MainViewModel) {
                 }
             }
 
+            if (needsRelogin.isNotEmpty()) {
+                item {
+                    val first = needsRelogin.first()
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "${needsRelogin.size} 个账号需要补登。其他有效会话仍可签到。",
+                            modifier = Modifier.weight(1f), color = Muted, fontSize = 13.sp
+                        )
+                        TextButton(
+                            onClick = { dialog = AccountDialog(AccountAction.RELOGIN, first.id) },
+                            enabled = !operationsBusy
+                        ) { Text("去补登") }
+                    }
+                }
+            }
+
             item {
                 PrimaryActions(
                     busy = operationsBusy,
                     onLoginAll = viewModel::loginAll,
                     onCheckAll = viewModel::checkAll,
-                    onScan = { scanner.launch(scanOptions) }
+                    onScan = { viewModel.prepareCameraScan { scanner.launch(scanOptions) } }
                 )
             }
 
@@ -163,15 +186,16 @@ fun MainScreen(state: UiState, viewModel: MainViewModel) {
             item {
                 AccountsHeader(
                     accountCount = state.accounts.size,
-                    autoLogin = state.autoLoginOnLaunch,
-                    onAutoLoginChange = viewModel::setAutoLoginOnLaunch,
+                    checkOnLaunch = state.checkOnLaunch,
+                    onCheckOnLaunchChange = viewModel::setCheckOnLaunch,
+                    canAdd = !operationsBusy,
                     onAdd = openAddAccount
                 )
             }
 
             if (state.accounts.isEmpty()) {
                 item {
-                    EmptyAccountsCard(onAdd = openAddAccount)
+                    EmptyAccountsCard(canAdd = !operationsBusy, onAdd = openAddAccount)
                 }
             } else {
                 items(state.accounts, key = { it.id }) { account ->
@@ -181,15 +205,15 @@ fun MainScreen(state: UiState, viewModel: MainViewModel) {
                         editingEnabled = !state.accountWritePending,
                         onToggle = { viewModel.toggleAccount(account.id, it) },
                         onCheck = { viewModel.checkOne(account.id) },
-                        onLogin = { viewModel.loginOne(account.id) },
-                        onQrLogin = { viewModel.beginQrLogin(account.id) },
+                        onRelogin = { dialog = AccountDialog(AccountAction.RELOGIN, account.id) },
+                        onLogout = { dialog = AccountDialog(AccountAction.LOGOUT, account.id) },
                         onEdit = {
                             viewModel.clearAccountEditError()
-                            editingAccountId = account.id
+                            dialog = AccountDialog(AccountAction.EDIT, account.id)
                         },
                         onDelete = {
                             viewModel.clearAccountEditError()
-                            deletingAccountId = account.id
+                            dialog = AccountDialog(AccountAction.DELETE, account.id)
                         }
                     )
                 }
@@ -203,7 +227,7 @@ fun MainScreen(state: UiState, viewModel: MainViewModel) {
 
             item {
                 Text(
-                    text = "说明：动态二维码可能绑定扫码账号或单次会话。应用会立即把同一份码并发提交给所有账号；若平台拒绝复用，请让每个账号分别补登或手工扫码。",
+                    text = "签到仅使用已启用且通过校验的会话。动态二维码若被平台拒绝复用，请遵循课堂规则分别操作。",
                     color = Muted,
                     fontSize = 12.sp,
                     lineHeight = 18.sp
@@ -212,57 +236,157 @@ fun MainScreen(state: UiState, viewModel: MainViewModel) {
         }
     }
 
-    if (showAddDialog) {
-        AccountEditorDialog(
+    val selected = dialog
+    val account = state.accounts.firstOrNull { it.id == selected?.accountId }
+    val dismiss = { dialog = null }
+    when (selected?.action) {
+        AccountAction.ADD -> LoginMethodDialog(
+            title = "添加账号",
+            passwordLabel = "手动输入账号密码",
+            qrLabel = "扫码登录",
+            enabled = !operationsBusy,
+            onPassword = { dialog = AccountDialog(AccountAction.ADD_PASSWORD) },
+            onQr = { dialog = AccountDialog(AccountAction.ADD_QR) },
+            onDismiss = dismiss
+        )
+        AccountAction.ADD_PASSWORD -> AccountEditorDialog(
             existing = null,
+            mode = EditorMode.ADD,
             saving = state.accountWritePending,
             error = state.accountEditError,
-            onDismiss = { showAddDialog = false },
-            onSave = { viewModel.addAccount(it) { showAddDialog = false } }
+            onDismiss = dismiss,
+            onSave = { entry -> viewModel.addAccount(entry) { dismiss(); viewModel.loginOne(entry.id) } }
         )
-    }
-
-    val editing = state.accounts.firstOrNull { it.id == editingAccountId }
-    if (editing != null) {
-        AccountEditorDialog(
-            existing = editing,
-            saving = state.accountWritePending,
-            error = state.accountEditError,
-            onDismiss = { editingAccountId = null },
-            onSave = { viewModel.updateAccount(it) { editingAccountId = null } }
-        )
-    }
-
-    val deleting = state.accounts.firstOrNull { it.id == deletingAccountId }
-    if (deleting != null) {
-        AlertDialog(
-            onDismissRequest = { if (!state.accountWritePending) deletingAccountId = null },
-            title = { Text("删除账号") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("确定删除 ${deleting.title} 及其本机密码和会话吗？")
-                    if (state.accountEditError.isNotBlank()) {
-                        Text(state.accountEditError, color = MaterialTheme.colorScheme.error)
+        AccountAction.ADD_QR -> QrRegionDialog(onDismiss = dismiss, enabled = !operationsBusy) { region ->
+            dismiss()
+            viewModel.beginQrAdd(region)
+        }
+        AccountAction.EDIT -> if (account != null) {
+            AccountEditorDialog(
+                existing = account,
+                mode = EditorMode.EDIT,
+                saving = state.accountWritePending,
+                error = state.accountEditError,
+                onDismiss = dismiss,
+                onSave = { viewModel.updateAccount(it, dismiss) }
+            )
+        }
+        AccountAction.RELOGIN -> if (account != null) {
+            LoginMethodDialog(
+                title = "补登 · ${account.title}",
+                passwordLabel = "输入新账密",
+                qrLabel = "扫码补登",
+                enabled = !operationsBusy,
+                onSaved = if (account.hasSavedCredentials) ({ dismiss(); viewModel.loginOne(account.id) }) else null,
+                onPassword = { dialog = AccountDialog(AccountAction.RELOGIN_PASSWORD, account.id) },
+                onQr = { dismiss(); viewModel.beginQrLogin(account.id) },
+                onDismiss = dismiss
+            )
+        }
+        AccountAction.RELOGIN_PASSWORD -> if (account != null) {
+            AccountEditorDialog(
+                existing = account,
+                mode = EditorMode.RELOGIN,
+                saving = false,
+                error = "",
+                onDismiss = dismiss,
+                onSave = { entry -> dismiss(); viewModel.loginOne(account.id, entry) }
+            )
+        }
+        AccountAction.LOGOUT -> if (account != null) {
+            AlertDialog(
+                onDismissRequest = dismiss,
+                title = { Text("退出登录") },
+                text = { Text("结束 ${account.title} 的当前会话？服务端确认后会清除本机会话并暂停该账号的批量操作，直到你手动补登。") },
+                confirmButton = {
+                    TextButton(onClick = { dismiss(); viewModel.logout(account.id) }, enabled = !operationsBusy) {
+                        Text("退出登录")
                     }
+                },
+                dismissButton = { TextButton(onClick = dismiss) { Text("取消") } }
+            )
+        }
+        AccountAction.DELETE -> if (account != null) {
+            AlertDialog(
+                onDismissRequest = { if (!state.accountWritePending) dismiss() },
+                title = { Text("删除账号") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("删除 ${account.title} 及其本机密码和会话？删除不会向服务端退出；要结束会话，请先退出登录。")
+                        if (state.accountEditError.isNotBlank()) {
+                            Text(state.accountEditError, color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = { viewModel.removeAccount(account.id, dismiss) },
+                        enabled = !state.accountWritePending
+                    ) { Text(if (state.accountWritePending) "正在删除…" else "删除") }
+                },
+                dismissButton = {
+                    TextButton(onClick = dismiss, enabled = !state.accountWritePending) { Text("取消") }
                 }
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = { viewModel.removeAccount(deleting.id) { deletingAccountId = null } },
-                    enabled = !state.accountWritePending
-                ) { Text(if (state.accountWritePending) "正在删除…" else "删除") }
-            },
-            dismissButton = {
-                TextButton(onClick = { deletingAccountId = null }, enabled = !state.accountWritePending) {
-                    Text("取消")
-                }
-            }
-        )
+            )
+        }
+        null -> Unit
     }
 
     state.qrLogin?.let { qr ->
         QrLoginDialog(qr = qr, onCancel = viewModel::cancelQrLogin)
     }
+}
+
+@Composable
+private fun LoginMethodDialog(
+    title: String,
+    passwordLabel: String,
+    qrLabel: String,
+    enabled: Boolean,
+    onPassword: () -> Unit,
+    onQr: () -> Unit,
+    onDismiss: () -> Unit,
+    onSaved: (() -> Unit)? = null
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (onSaved != null) {
+                    OutlinedButton(onClick = onSaved, modifier = Modifier.fillMaxWidth(), enabled = enabled) {
+                        Text("沿用已保存的账密")
+                    }
+                }
+                OutlinedButton(onClick = onPassword, modifier = Modifier.fillMaxWidth(), enabled = enabled) {
+                    Text(passwordLabel)
+                }
+                Button(onClick = onQr, modifier = Modifier.fillMaxWidth(), enabled = enabled) { Text(qrLabel) }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("取消") } }
+    )
+}
+
+@Composable
+private fun QrRegionDialog(onDismiss: () -> Unit, enabled: Boolean, onSelect: (Region) -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("扫码登录 · 选择区域") },
+        text = {
+            Column(
+                modifier = Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Region.entries.forEach { region ->
+                    OutlinedButton(onClick = { onSelect(region) }, modifier = Modifier.fillMaxWidth(), enabled = enabled) {
+                        Text(region.label)
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("取消") } }
+    )
 }
 
 @Composable
@@ -275,7 +399,7 @@ private fun HeroHeader() {
             Text("雨课堂 · 多账号签到", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(6.dp))
             Text(
-                "保存多个账号 session，一次扫码并发提交签到。密码与 Cookie 使用 Android Keystore 加密保存在本机。",
+                "管理多个账号，仅使用通过校验的会话签到。密码与 Cookie 加密保存在本机。",
                 color = Color(0xFFCCFBF1),
                 lineHeight = 20.sp
             )
@@ -297,7 +421,7 @@ private fun PrimaryActions(
             modifier = Modifier.fillMaxWidth(),
             colors = ButtonDefaults.buttonColors(containerColor = Teal)
         ) {
-            Text("扫码并同时为全部账号签到", fontWeight = FontWeight.Bold)
+            Text("扫码签到（仅有效会话）", fontWeight = FontWeight.Bold)
         }
         Row(
             modifier = Modifier
@@ -305,7 +429,7 @@ private fun PrimaryActions(
                 .horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            OutlinedButton(onClick = onLoginAll, enabled = !busy) { Text("一键全部登录") }
+            OutlinedButton(onClick = onLoginAll, enabled = !busy) { Text("批量密码补登") }
             OutlinedButton(onClick = onCheckAll, enabled = !busy) { Text("检查全部登录态") }
         }
     }
@@ -339,8 +463,9 @@ private fun ManualCodeCard(
 @Composable
 private fun AccountsHeader(
     accountCount: Int,
-    autoLogin: Boolean,
-    onAutoLoginChange: (Boolean) -> Unit,
+    checkOnLaunch: Boolean,
+    onCheckOnLaunchChange: (Boolean) -> Unit,
+    canAdd: Boolean,
     onAdd: () -> Unit
 ) {
     Card(colors = CardDefaults.cardColors(containerColor = Color.White)) {
@@ -354,18 +479,18 @@ private fun AccountsHeader(
             Column(modifier = Modifier.weight(1f)) {
                 Text("账号列表 ($accountCount)", fontSize = 18.sp, fontWeight = FontWeight.Bold)
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Switch(checked = autoLogin, onCheckedChange = onAutoLoginChange)
+                    Switch(checked = checkOnLaunch, onCheckedChange = onCheckOnLaunchChange)
                     Spacer(Modifier.width(6.dp))
-                    Text("启动时自动全部登录", color = Muted, fontSize = 13.sp)
+                    Text("启动时检查登录态", color = Muted, fontSize = 13.sp)
                 }
             }
-            Button(onClick = onAdd) { Text("添加账号") }
+            Button(onClick = onAdd, enabled = canAdd) { Text("添加账号") }
         }
     }
 }
 
 @Composable
-private fun EmptyAccountsCard(onAdd: () -> Unit) {
+private fun EmptyAccountsCard(canAdd: Boolean, onAdd: () -> Unit) {
     Card(colors = CardDefaults.cardColors(containerColor = Color.White)) {
         Column(
             modifier = Modifier
@@ -375,9 +500,9 @@ private fun EmptyAccountsCard(onAdd: () -> Unit) {
         ) {
             Text("还没有账号", fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(6.dp))
-            Text("先添加账号。密码可留空，之后用微信扫码补登。", color = Muted, fontSize = 13.sp)
+            Text("可以输入账号密码，也可以直接用微信扫码添加。", color = Muted, fontSize = 13.sp)
             Spacer(Modifier.height(12.dp))
-            Button(onClick = onAdd) { Text("添加第一个账号") }
+            Button(onClick = onAdd, enabled = canAdd) { Text("添加第一个账号") }
         }
     }
 }
@@ -389,8 +514,8 @@ private fun AccountCard(
     editingEnabled: Boolean,
     onToggle: (Boolean) -> Unit,
     onCheck: () -> Unit,
-    onLogin: () -> Unit,
-    onQrLogin: () -> Unit,
+    onRelogin: () -> Unit,
+    onLogout: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -405,7 +530,8 @@ private fun AccountCard(
                 Column(modifier = Modifier.weight(1f)) {
                     Text(account.title, fontSize = 17.sp, fontWeight = FontWeight.Bold)
                     Spacer(Modifier.height(3.dp))
-                    Text("${maskIdentifier(account.identifier)} · ${account.region.label}", color = Muted, fontSize = 13.sp)
+                    val identifier = if (account.identifier.isBlank()) "扫码添加" else maskIdentifier(account.identifier)
+                    Text("$identifier · ${account.region.label}", color = Muted, fontSize = 13.sp)
                 }
                 Column(horizontalAlignment = Alignment.End) {
                     Switch(checked = account.enabled, onCheckedChange = onToggle, enabled = !busy)
@@ -430,10 +556,11 @@ private fun AccountCard(
 
             Text(
                 when {
-                    account.session.hasSession && account.password.isNotBlank() -> "已保存 session 与加密密码"
-                    account.session.hasSession -> "已保存 session；无密码时用扫码补登"
-                    account.password.isNotBlank() -> "已保存加密密码，尚未取得 session"
-                    else -> "尚未登录；可密码登录或微信扫码补登"
+                    account.loginPaused -> "批量操作已暂停，手动补登后恢复"
+                    account.session.hasSession && account.hasSavedCredentials -> "已加密保存会话与账密"
+                    account.session.hasSession -> "已加密保存会话，未保存密码"
+                    account.hasSavedCredentials -> "已加密保存账密，没有可用会话"
+                    else -> "没有可用会话"
                 },
                 color = Muted,
                 fontSize = 12.sp
@@ -445,9 +572,11 @@ private fun AccountCard(
                     .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Button(onClick = onLogin, enabled = !busy) { Text("登录") }
-                OutlinedButton(onClick = onCheck, enabled = !busy) { Text("检查") }
-                OutlinedButton(onClick = onQrLogin, enabled = !busy) { Text("扫码补登") }
+                Button(onClick = onRelogin, enabled = !busy) { Text("补登") }
+                OutlinedButton(onClick = onCheck, enabled = !busy && !account.loginPaused) { Text("检查") }
+                if (account.session.hasSession) {
+                    OutlinedButton(onClick = onLogout, enabled = !busy) { Text("退出登录") }
+                }
             }
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -511,6 +640,7 @@ private fun StatusBanner(message: String, onDismiss: () -> Unit) {
 @Composable
 private fun AccountEditorDialog(
     existing: Account?,
+    mode: EditorMode,
     saving: Boolean,
     error: String,
     onDismiss: () -> Unit,
@@ -522,12 +652,23 @@ private fun AccountEditorDialog(
     var region by remember(existing?.id) { mutableStateOf(existing?.region ?: Region.STANDARD) }
     var showPassword by remember(existing?.id) { mutableStateOf(false) }
     var clearPassword by remember(existing?.id) { mutableStateOf(false) }
+    var officialLoginUnavailable by remember(region) { mutableStateOf(false) }
+    val uriHandler = LocalUriHandler.current
     val sameIdentity = existing != null && identifier.trim() == existing.identifier && region == existing.region
-    val storedPassword = if (sameIdentity) existing?.password.orEmpty() else ""
+    val storedPassword = if (mode == EditorMode.EDIT && sameIdentity) existing?.password.orEmpty() else ""
+    val canSubmit = when (mode) {
+        EditorMode.ADD, EditorMode.RELOGIN -> identifier.isNotBlank() && password.isNotBlank()
+        EditorMode.EDIT -> identifier.isNotBlank() || (existing?.identifier == "" && password.isEmpty())
+    }
+    val title = when (mode) {
+        EditorMode.ADD -> "输入账密添加账号"
+        EditorMode.EDIT -> "编辑账号"
+        EditorMode.RELOGIN -> "输入新账密 · ${existing?.title.orEmpty()}"
+    }
 
     AlertDialog(
         onDismissRequest = { if (!saving) onDismiss() },
-        title = { Text(if (existing == null) "添加账号" else "编辑账号") },
+        title = { Text(title) },
         text = {
             Column(
                 modifier = Modifier
@@ -551,7 +692,13 @@ private fun AccountEditorDialog(
                         clearPassword = false
                         if (it.isEmpty()) showPassword = false
                     },
-                    label = { Text(if (storedPassword.isNotEmpty() && !clearPassword) "新密码（留空保留）" else "密码（可留空）") },
+                    label = {
+                        Text(when {
+                            mode != EditorMode.EDIT -> "密码"
+                            storedPassword.isNotEmpty() && !clearPassword -> "新密码（留空保留）"
+                            else -> "密码（可留空）"
+                        })
+                    },
                     enabled = !saving,
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
@@ -574,38 +721,59 @@ private fun AccountEditorDialog(
                         Text(if (clearPassword) "撤销清除密码" else "清除已存密码")
                     }
                 }
-                OutlinedTextField(
-                    value = displayName,
-                    onValueChange = { displayName = it },
-                    label = { Text("备注名（可选）") },
-                    enabled = !saving,
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Text("区域", fontWeight = FontWeight.SemiBold)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Region.entries.forEach { option ->
-                        if (option == region) {
-                            Button(onClick = { region = option }, enabled = !saving) { Text(option.label) }
-                        } else {
-                            OutlinedButton(onClick = { region = option }, enabled = !saving) { Text(option.label) }
+                if (mode != EditorMode.RELOGIN) {
+                    OutlinedTextField(
+                        value = displayName,
+                        onValueChange = { displayName = it },
+                        label = { Text("备注名（可选）") },
+                        enabled = !saving,
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Text("区域", fontWeight = FontWeight.SemiBold)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Region.entries.forEach { option ->
+                            if (option == region) {
+                                Button(onClick = { region = option }, enabled = !saving) { Text(option.label) }
+                            } else {
+                                OutlinedButton(onClick = { region = option }, enabled = !saving) { Text(option.label) }
+                            }
                         }
                     }
+                } else {
+                    Text("区域：${region.label}", color = Muted, fontSize = 13.sp)
                 }
                 Text(
-                    if (existing != null && !sameIdentity) {
-                        "更改账号或区域后，不会沿用旧密码和会话，需要重新登录。"
-                    } else {
-                        "密码和会话加密保存在本机；卸载应用或清除数据后无法恢复。"
+                    when {
+                        mode == EditorMode.RELOGIN -> "登录和会话校验成功后才替换旧账密。"
+                        mode == EditorMode.EDIT && !sameIdentity -> "更改账号或区域后，不会沿用旧密码和会话。"
+                        else -> "密码和会话加密保存在本机；卸载应用或清除数据后无法恢复。"
                     },
                     color = Muted,
                     fontSize = 12.sp
                 )
+                if (mode != EditorMode.EDIT) {
+                    TextButton(
+                        onClick = {
+                            officialLoginUnavailable = try {
+                                uriHandler.openUri("https://${region.host}/web")
+                                false
+                            } catch (_: IllegalArgumentException) {
+                                true
+                            }
+                        },
+                        enabled = !saving
+                    ) { Text("打开本区域的官方登录页") }
+                    Text("验证码由官方页面处理。网页登录不会把账号导入本应用。", color = Muted, fontSize = 12.sp)
+                    if (officialLoginUnavailable) {
+                        Text("无法打开浏览器。请使用扫码登录。", color = MaterialTheme.colorScheme.error)
+                    }
+                }
                 if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error)
             }
         },
@@ -622,8 +790,15 @@ private fun AccountEditorDialog(
                         )
                     )
                 },
-                enabled = identifier.isNotBlank() && !saving
-            ) { Text(if (saving) "正在保存…" else "保存") }
+                enabled = canSubmit && !saving
+            ) {
+                Text(when {
+                    saving -> "正在保存…"
+                    mode == EditorMode.ADD -> "保存并登录"
+                    mode == EditorMode.RELOGIN -> "登录并更新"
+                    else -> "保存"
+                })
+            }
         },
         dismissButton = { TextButton(onClick = onDismiss, enabled = !saving) { Text("取消") } }
     )
@@ -638,7 +813,7 @@ private fun QrLoginDialog(qr: QrLoginState, onCancel: () -> Unit) {
     }
     AlertDialog(
         onDismissRequest = onCancel,
-        title = { Text("扫码补登 · ${qr.accountTitle}") },
+        title = { Text("${if (qr.accountId == null) "扫码添加" else "扫码补登"} · ${qr.accountTitle}") },
         text = {
             Column(
                 modifier = Modifier.fillMaxWidth(),
@@ -655,7 +830,7 @@ private fun QrLoginDialog(qr: QrLoginState, onCancel: () -> Unit) {
                     else -> Text("二维码生成失败", color = MaterialTheme.colorScheme.error)
                 }
                 Text(qr.status, color = Muted, fontSize = 13.sp)
-                Text("请用对应账号扫码，将确认留在微信中完成。不要转发登录二维码。", color = Muted, fontSize = 12.sp)
+                Text("请用目标账号扫码并在微信中确认。不要转发登录二维码。", color = Muted, fontSize = 12.sp)
             }
         },
         confirmButton = { TextButton(onClick = onCancel, enabled = !qr.saving) { Text("取消") } }
@@ -665,6 +840,7 @@ private fun QrLoginDialog(qr: QrLoginState, onCancel: () -> Unit) {
 private fun stateColors(state: SessionState): Pair<Color, Color> = when (state) {
     SessionState.VALID -> Color(0xFFDCFCE7) to Color(0xFF166534)
     SessionState.INVALID -> Color(0xFFFEE4E2) to Color(0xFFB42318)
+    SessionState.SIGNED_OUT -> Color(0xFFE9EEF5) to Color(0xFF475569)
     SessionState.NEEDS_QR -> Color(0xFFFFF4D6) to Color(0xFF8A5A00)
     SessionState.LOGGING_IN -> Color(0xFFE0F2FE) to Color(0xFF075985)
     SessionState.NETWORK_ERROR -> Color(0xFFFEF3C7) to Color(0xFF92400E)

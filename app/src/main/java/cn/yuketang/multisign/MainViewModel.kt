@@ -24,7 +24,7 @@ import kotlinx.coroutines.sync.withPermit
 data class UiState(
     val accounts: List<Account> = emptyList(),
     val busy: Boolean = false,
-    val autoLoginOnLaunch: Boolean = true,
+    val checkOnLaunch: Boolean = true,
     val statusMessage: String = "",
     val results: List<AccountResult> = emptyList(),
     val qrLogin: QrLoginState? = null,
@@ -40,19 +40,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val state: StateFlow<UiState> = _state.asStateFlow()
 
     private var qrPollingJob: Job? = null
+    private var preparedScanIds: Set<String>? = null
     private val accountStorageReady: Boolean
 
     init {
         val loaded = runCatching { repository.load() }
         accountStorageReady = loaded.isSuccess
-        val autoLogin = repository.autoLoginOnLaunch()
+        val checkOnLaunch = repository.checkOnLaunch()
         _state.value = UiState(
             accounts = loaded.getOrDefault(emptyList()),
-            autoLoginOnLaunch = autoLogin,
+            checkOnLaunch = checkOnLaunch,
             statusMessage = if (accountStorageReady) "" else ACCOUNT_STORAGE_ERROR
         )
-        if (autoLogin && _state.value.accounts.any { it.enabled }) {
-            viewModelScope.launch { loginAll() }
+        if (checkOnLaunch && _state.value.accounts.any { it.participatesInBatch }) {
+            viewModelScope.launch { checkAll() }
         }
     }
 
@@ -93,23 +94,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(accountEditError = "") }
     }
 
-    fun setAutoLoginOnLaunch(enabled: Boolean) {
-        repository.setAutoLoginOnLaunch(enabled)
-        _state.update { it.copy(autoLoginOnLaunch = enabled) }
+    fun setCheckOnLaunch(enabled: Boolean) {
+        repository.setCheckOnLaunch(enabled)
+        _state.update { it.copy(checkOnLaunch = enabled) }
     }
 
     fun loginAll() {
-        if (_state.value.busy) return
-        val accounts = _state.value.accounts.filter { it.enabled }
+        if (networkBusy()) return
+        val accounts = _state.value.accounts.filter { it.participatesInBatch && it.hasSavedCredentials }
         if (accounts.isEmpty()) {
-            _state.update { it.copy(statusMessage = "请先添加并启用账号") }
+            showStatus("没有可沿用已存密码的启用账号，可在账号卡片单独补登")
             return
         }
         _state.update {
             it.copy(
                 busy = true,
                 results = emptyList(),
-                statusMessage = "正在校验并登录 ${accounts.size} 个账号…"
+                statusMessage = "正在校验 ${accounts.size} 个账号，并为失效会话尝试已保存的账密…"
             )
         }
 
@@ -140,10 +141,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun checkAll() {
-        if (_state.value.busy) return
-        val accounts = _state.value.accounts.filter { it.enabled }
+        if (networkBusy()) return
+        val accounts = _state.value.accounts.filter { it.participatesInBatch }
         if (accounts.isEmpty()) {
-            _state.update { it.copy(statusMessage = "没有启用的账号") }
+            showStatus("没有启用且未主动退出的账号")
             return
         }
         _state.update {
@@ -154,15 +155,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         launchBusy {
-            val semaphore = Semaphore(10)
-            val checked = supervisorScope {
-                accounts.map { account ->
-                    async(Dispatchers.IO) {
-                        semaphore.withPermit { checkOnly(account) }
-                    }
-                }.awaitAll()
-            }
-            val saved = persistNetworkResults(checked) ?: return@launchBusy
+            val saved = checkAccounts(accounts) ?: return@launchBusy
             val accountResults = saved.map {
                 AccountResult(it.id, it.title, it.state == SessionState.VALID, it.stateMessage)
             }
@@ -177,7 +170,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun checkOne(accountId: String) {
-        if (_state.value.busy) return
+        if (networkBusy()) return
         val account = _state.value.accounts.firstOrNull { it.id == accountId } ?: return
         _state.update { it.copy(busy = true, statusMessage = "正在检查 ${account.title}…") }
         launchBusy {
@@ -187,67 +180,153 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun loginOne(accountId: String) {
-        if (_state.value.busy) return
+    fun loginOne(accountId: String, replacement: Account? = null) {
+        if (networkBusy()) return
         val account = _state.value.accounts.firstOrNull { it.id == accountId } ?: return
         _state.update { it.copy(busy = true, statusMessage = "正在登录 ${account.title}…") }
         launchBusy {
-            val result = withContextIo { ensureLoggedIn(account) }
-            val saved = persistNetworkResults(listOf(result.first))?.singleOrNull() ?: return@launchBusy
+            val result = if (replacement == null) {
+                ensureLoggedIn(account)
+            } else {
+                loginWithCredentials(account, replacement.identifier, replacement.password)
+            }
+            val saved = persistNetworkResults(
+                listOf(result.first),
+                replaceCredentialsFor = account.takeIf { replacement != null && result.second }
+            )?.singleOrNull() ?: return@launchBusy
             _state.update { it.copy(statusMessage = "${saved.title}：${saved.stateMessage}") }
         }
     }
 
-    fun scanAndCheckIn(payload: String) {
-        if (_state.value.busy) return
-        val accounts = _state.value.accounts.filter { it.enabled }
-        if (accounts.isEmpty()) {
-            _state.update { it.copy(statusMessage = "没有启用的账号") }
-            return
-        }
-        _state.update {
-            it.copy(
-                busy = true,
-                results = emptyList(),
-                statusMessage = "正在为 ${accounts.size} 个账号提交同一份签到码…"
-            )
-        }
+    fun logout(accountId: String) {
+        if (networkBusy()) return
+        val account = _state.value.accounts.firstOrNull { it.id == accountId && it.session.hasSession } ?: return
+        _state.update { it.copy(busy = true, statusMessage = "正在退出 ${account.title} 的当前会话…") }
         launchBusy {
-            val semaphore = Semaphore(16)
-            val outcomes = supervisorScope {
-                accounts.map { account ->
-                    async(Dispatchers.IO) {
-                        semaphore.withPermit { scanForOne(account, payload) }
-                    }
-                }.awaitAll()
+            val outcome = client.logoutCurrentSession(account)
+            if (!outcome.ended) {
+                showStatus("${account.title}：${outcome.message}，未删除本机会话")
+                return@launchBusy
             }
-            val map = outcomes.associateBy { it.first.id }
-            val saved = persistNetworkResults(outcomes.map { it.first }) ?: return@launchBusy
-            val results = saved.map { account ->
-                val outcome = map.getValue(account.id).second
-                AccountResult(account.id, account.title, outcome.success, outcome.message)
-            }
-            val success = results.count { it.success }
-            _state.update {
-                it.copy(
-                    results = results,
-                    statusMessage = "签到请求完成：成功 $success / ${results.size}"
+            val changed = account.clearSession(true, "服务端已确认退出；需手动补登", System.currentTimeMillis())
+            val saved = persistNetworkResults(listOf(changed))?.singleOrNull() ?: return@launchBusy
+            _state.update { state ->
+                state.copy(
+                    results = state.results.filterNot { it.accountId == saved.id },
+                    statusMessage = "${saved.title}：${saved.stateMessage}"
                 )
             }
         }
     }
 
+    fun prepareCameraScan(onReady: () -> Unit) {
+        if (networkBusy()) return
+        preparedScanIds = null
+        startCheckInValidation()
+        launchBusy {
+            val verified = verifyForCheckIn() ?: return@launchBusy
+            preparedScanIds = verified.map { it.id }.toSet()
+            onReady()
+        }
+    }
+
+    fun handleCameraScan(payload: String?) {
+        val verifiedIds = preparedScanIds.orEmpty()
+        preparedScanIds = null
+        if (payload.isNullOrBlank()) return
+        if (networkBusy()) {
+            showStatus("正在处理账号，请稍后重新扫码")
+            return
+        }
+        val accounts = selectVerifiedAccounts(_state.value.accounts, verifiedIds)
+        if (accounts.isEmpty()) {
+            showStatus("没有已核验的有效会话，请补登或重新打开扫码")
+            return
+        }
+        _state.update { it.copy(busy = true) }
+        launchBusy { submitCheckIn(accounts, payload) }
+    }
+
+    fun scanAndCheckIn(payload: String) {
+        if (networkBusy()) return
+        startCheckInValidation()
+        launchBusy {
+            val verified = verifyForCheckIn() ?: return@launchBusy
+            submitCheckIn(verified, payload)
+        }
+    }
+
+    private fun startCheckInValidation() {
+        _state.update { it.copy(busy = true, results = emptyList(), statusMessage = "正在核验可用于签到的会话…") }
+    }
+
+    private suspend fun verifyForCheckIn(): List<Account>? {
+        val active = _state.value.accounts.filter { it.participatesInBatch }
+        val candidates = active.filter { it.session.hasSession }
+        if (candidates.isEmpty()) {
+            showStatus("没有可核验的会话，请先登录或补登")
+            return null
+        }
+        val checked = checkAccounts(candidates) ?: return null
+        val selected = checked.filter { it.hasUsableSession }
+        if (selected.isEmpty()) {
+            showStatus("没有通过校验的会话；可补登已失效的账号，或稍后再检查")
+            return null
+        }
+        val skipped = (active.size - selected.size).coerceAtLeast(0)
+        showStatus("已核验 ${selected.size} 个有效会话，跳过 $skipped 个不可用账号")
+        return selected
+    }
+
+    private suspend fun checkAccounts(accounts: List<Account>): List<Account>? {
+        val semaphore = Semaphore(8)
+        val checked = supervisorScope {
+            accounts.map { account -> async { semaphore.withPermit { checkOnly(account) } } }.awaitAll()
+        }
+        return persistNetworkResults(checked)
+    }
+
+    private suspend fun submitCheckIn(accounts: List<Account>, payload: String) {
+        _state.update {
+            it.copy(
+                results = emptyList(),
+                statusMessage = "正在为 ${accounts.size} 个已核验账号提交签到…"
+            )
+        }
+        val semaphore = Semaphore(16)
+        val outcomes = supervisorScope {
+            accounts.map { account -> async { semaphore.withPermit { scanForOne(account, payload) } } }.awaitAll()
+        }
+        val byId = outcomes.associate { (account, outcome) -> account.id to outcome }
+        val saved = persistNetworkResults(outcomes.map { it.first }) ?: return
+        val results = saved.map { account ->
+            val outcome = byId.getValue(account.id)
+            AccountResult(account.id, account.title, outcome.success, outcome.message)
+        }
+        val success = results.count { it.success }
+        _state.update {
+            it.copy(results = results, statusMessage = "有效会话的签到请求完成：成功 $success / ${results.size}")
+        }
+    }
+
     fun beginQrLogin(accountId: String) {
-        if (_state.value.busy || _state.value.accountWritePending) return
         val account = _state.value.accounts.firstOrNull { it.id == accountId } ?: return
-        _state.update { it.copy(busy = true, qrLogin = QrLoginState(account.id, account.title)) }
+        startQrLogin(account.region, account)
+    }
+
+    fun beginQrAdd(region: Region) = startQrLogin(region, null)
+
+    private fun startQrLogin(region: Region, account: Account?) {
+        if (networkBusy()) return
+        val qr = QrLoginState(account?.id, account?.title ?: region.label)
+        _state.update { it.copy(busy = true, qrLogin = qr) }
         qrPollingJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
             try {
-                runQrLogin(account)
+                runQrLogin(region, account)
             } catch (error: CancellationException) {
                 throw error
             } catch (_: Exception) {
-                _state.update { it.copy(statusMessage = "扫码补登未完成，请重试") }
+                showStatus("扫码登录未完成，请重试")
             } finally {
                 if (qrPollingJob === coroutineContext[Job]) {
                     qrPollingJob = null
@@ -274,8 +353,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(statusMessage = "") }
     }
 
-    private suspend fun runQrLogin(account: Account) {
-        val ticket = client.requestQrTicket(account.region).getOrElse { error ->
+    private suspend fun runQrLogin(region: Region, account: Account?) {
+        val ticket = client.requestQrTicket(region).getOrElse { error ->
             _state.update { it.copy(statusMessage = error.message ?: "获取登录二维码失败") }
             return
         }
@@ -284,9 +363,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         val deadline = ticket.issuedAt + 280_000L
         while (System.currentTimeMillis() < deadline) {
-            val poll = client.pollQrLogin(account.region, ticket)
+            val poll = client.pollQrLogin(region, ticket)
             if (poll.success) {
-                finishQrLogin(account, poll)
+                finishQrLogin(region, account, poll)
                 return
             }
             if (!poll.pending) {
@@ -299,8 +378,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(statusMessage = "登录二维码已过期，请重试") }
     }
 
-    private suspend fun finishQrLogin(account: Account, poll: QrPollResult) {
-        val expectedId = account.session.userId
+    private suspend fun finishQrLogin(region: Region, account: Account?, poll: QrPollResult) {
+        val expectedId = account?.session?.userId.orEmpty()
         if (expectedId.isNotBlank() && poll.userId.isNotBlank() && expectedId != poll.userId) {
             _state.update { it.copy(statusMessage = "扫码确认的用户与原账号不一致，请用对应账号补登") }
             return
@@ -308,22 +387,60 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _state.update {
             it.copy(qrLogin = it.qrLogin?.copy(status = "扫码已确认，正在校验会话…"))
         }
-        val login = client.completeQrLogin(account.region, poll)
+        val login = client.completeQrLogin(region, poll)
         val session = login.session
         if (!login.success || session == null) {
             _state.update { it.copy(statusMessage = login.message) }
             return
         }
+        if (expectedId.isNotBlank() && expectedId != session.userId) {
+            showStatus("无法确认是原账号，请使用对应账号补登；不同账号请单独添加")
+            return
+        }
         _state.update { it.copy(qrLogin = it.qrLogin?.copy(status = "正在加密保存会话…", saving = true)) }
-        val updated = account.copy(
-            profileName = login.displayName.ifBlank { account.profileName },
-            session = session.copy(userId = session.userId.ifBlank { expectedId }),
+        val entry = account ?: Account(region = region, identifier = "")
+        val updated = entry.copy(
+            profileName = login.displayName.ifBlank { entry.profileName },
+            session = session,
             state = SessionState.VALID,
+            loginPaused = false,
             stateMessage = "扫码登录成功，会话已保存",
             lastCheckedAt = System.currentTimeMillis()
         )
-        val saved = persistNetworkResults(listOf(updated))?.singleOrNull() ?: return
-        _state.update { it.copy(statusMessage = "${saved.title}：${saved.stateMessage}") }
+        val saved = if (account == null) {
+            saveQrAddedAccount(updated)
+        } else {
+            persistNetworkResults(listOf(updated))?.singleOrNull()
+        } ?: return
+        showStatus("${saved.title}：${saved.stateMessage}")
+    }
+
+    private suspend fun saveQrAddedAccount(account: Account): Account? {
+        var savedId = account.id
+        if (!persistAccounts { accounts ->
+                val known = accounts.firstOrNull {
+                    account.session.userId.isNotBlank() && it.region == account.region &&
+                        it.session.userId == account.session.userId
+                }
+                if (known == null) {
+                    accounts + account
+                } else {
+                    savedId = known.id
+                    accounts.map {
+                        if (it.id == known.id) {
+                            it.copy(
+                                profileName = account.profileName.ifBlank { it.profileName },
+                                session = account.session,
+                                loginPaused = false,
+                                state = SessionState.VALID,
+                                stateMessage = "该账号已在列表中，已更新扫码会话",
+                                lastCheckedAt = account.lastCheckedAt
+                            )
+                        } else it
+                    }
+                }
+            }) return null
+        return _state.value.accounts.firstOrNull { it.id == savedId }
     }
 
     private fun launchBusy(block: suspend () -> Unit) {
@@ -341,55 +458,53 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun ensureLoggedIn(account: Account): Pair<Account, Boolean> {
-        if (!account.session.hasSession) {
-            return loginWithSavedPassword(account)
+        val checked = if (account.session.hasSession) checkOnly(account) else account
+        if (checked.session.hasSession) {
+            return checked to (checked.state == SessionState.VALID)
         }
-        val validation = client.validateSession(account)
-        if (validation.valid) {
-            return account.copy(
-                profileName = validation.displayName.ifBlank { account.profileName },
-                session = validation.session ?: account.session,
-                state = SessionState.VALID,
-                stateMessage = "登录有效",
-                lastCheckedAt = System.currentTimeMillis()
-            ) to true
-        }
-        if (!validation.invalid) {
-            return account.copy(
-                state = SessionState.NETWORK_ERROR,
-                stateMessage = validation.message,
-                lastCheckedAt = System.currentTimeMillis()
-            ) to false
-        }
-        return loginWithSavedPassword(account.copy(state = SessionState.INVALID, stateMessage = validation.message))
+        return loginWithCredentials(checked, checked.identifier, checked.password)
     }
 
-    private suspend fun loginWithSavedPassword(account: Account): Pair<Account, Boolean> {
-        if (account.password.isBlank()) {
-            return account.copy(
-                state = SessionState.NEEDS_QR,
-                stateMessage = "登录失效且未保存密码，请扫码补登",
-                lastCheckedAt = System.currentTimeMillis()
-            ) to false
+    private suspend fun loginWithCredentials(account: Account, identifier: String, password: String): Pair<Account, Boolean> {
+        if (identifier.isBlank() || password.isBlank()) {
+            return loginFailed(account, "没有可用账密，请扫码或输入账密补登")
         }
-        val login = client.loginWithPassword(account, account.password)
-        if (login.success && login.session != null) {
-            return account.copy(
-                profileName = login.displayName.ifBlank { account.profileName },
-                session = login.session,
-                state = SessionState.VALID,
-                stateMessage = "密码登录成功",
-                lastCheckedAt = System.currentTimeMillis()
-            ) to true
+        val login = client.loginWithPassword(account.copy(identifier = identifier), password)
+        val session = login.session
+        if (!login.success || session == null || !session.hasSession) {
+            return loginFailed(account, login.message)
+        }
+        val expectedId = account.session.userId
+        if (expectedId.isNotBlank() && expectedId != session.userId) {
+            return loginFailed(account, "无法确认是原账号；不同账号请单独添加")
         }
         return account.copy(
-            state = if (login.needsQr) SessionState.NEEDS_QR else SessionState.INVALID,
-            stateMessage = login.message,
+            identifier = identifier,
+            password = password,
+            profileName = login.displayName.ifBlank { account.profileName },
+            session = session,
+            state = SessionState.VALID,
+            loginPaused = false,
+            stateMessage = "密码登录成功，会话已保存",
             lastCheckedAt = System.currentTimeMillis()
-        ) to false
+        ) to true
     }
 
+    private fun loginFailed(account: Account, message: String): Pair<Account, Boolean> = account.copy(
+        state = when {
+            account.loginPaused -> SessionState.SIGNED_OUT
+            account.session.hasSession -> account.state
+            else -> SessionState.NEEDS_QR
+        },
+        stateMessage = message
+    ) to false
+
     private suspend fun checkOnly(account: Account): Account {
+        if (account.loginPaused) return account
+        if (!account.session.hasSession) {
+            if (account.state == SessionState.INVALID) return account
+            return account.copy(state = SessionState.NEEDS_QR, stateMessage = "没有已保存的有效会话。是否补登？")
+        }
         val validation = client.validateSession(account)
         return when {
             validation.valid -> account.copy(
@@ -399,10 +514,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 stateMessage = "登录有效",
                 lastCheckedAt = System.currentTimeMillis()
             )
-            validation.invalid -> account.copy(
-                state = SessionState.INVALID,
-                stateMessage = validation.message,
-                lastCheckedAt = System.currentTimeMillis()
+            validation.invalid -> account.clearSession(
+                signedOut = false,
+                message = "旧会话已失效并清除。是否补登？",
+                checkedAt = System.currentTimeMillis()
             )
             else -> account.copy(
                 state = SessionState.NETWORK_ERROR,
@@ -421,14 +536,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return failed to ScanOutcome(false, failed.stateMessage)
         }
         val outcome = client.scanAndCheckIn(account, payload)
-        val invalid = outcome.message.contains("登录已失效") || outcome.message.contains("尚未登录")
+        if (!outcome.success && (outcome.message.contains("失效") || outcome.message.contains("尚未登录"))) {
+            // The attendance endpoint may use a similar message for permission errors.
+            return checkOnly(account) to outcome
+        }
         val updated = account.copy(
             session = outcome.cookies?.let { account.session.copy(cookies = it) } ?: account.session,
-            state = if (invalid) SessionState.INVALID else account.state,
             stateMessage = outcome.message,
             lastCheckedAt = System.currentTimeMillis()
         )
         return updated to outcome
+    }
+
+    private fun networkBusy(): Boolean = _state.value.busy || _state.value.accountWritePending
+
+    private fun showStatus(message: String) {
+        _state.update { it.copy(statusMessage = message) }
     }
 
     private suspend fun <T> withContextIo(block: suspend () -> T): T =
@@ -459,15 +582,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private suspend fun persistNetworkResults(updates: List<Account>): List<Account>? {
+    private suspend fun persistNetworkResults(updates: List<Account>, replaceCredentialsFor: Account? = null): List<Account>? {
         val byId = updates.associateBy { it.id }
         val saved = persistAccounts { accounts ->
             accounts.map { current ->
                 val result = byId[current.id] ?: return@map current
+                val replace = replaceCredentialsFor != null && current.id == replaceCredentialsFor.id &&
+                    current.identifier == replaceCredentialsFor.identifier && current.password == replaceCredentialsFor.password
                 // A late network result must not revert an edit or restore a deleted account.
                 current.copy(
+                    identifier = if (replace) result.identifier else current.identifier,
+                    password = if (replace) result.password else current.password,
                     profileName = result.profileName,
                     session = result.session,
+                    loginPaused = result.loginPaused,
                     state = result.state,
                     stateMessage = result.stateMessage,
                     lastCheckedAt = result.lastCheckedAt

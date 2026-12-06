@@ -67,14 +67,15 @@ class LoginTest {
         val client = fakeClient { request ->
             assertNull(request.header("Cookie"))
             assertNull(request.header("X-CSRFToken"))
-            request.respond(500, "")
+            request.respond(500, """{"code":50202,"msg":"fixture-private-value"}""")
         }
         val account = Account(identifier = "student@example.test", session = Session("sessionid=stale; csrftoken=stale"))
 
         val result = client.loginWithPassword(account, "fixture")
         assertFalse(result.success)
         assertTrue(result.needsQr)
-        assertTrue(result.message.contains("HTTP 500"))
+        assertTrue(result.message.contains("提交密码登录请求失败（HTTP 500，业务码 50202）"))
+        assertFalse(result.message.contains("fixture-private-value"))
         assertNull(result.session)
     }
 

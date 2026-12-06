@@ -25,9 +25,9 @@ class AccountRepository(context: Context) {
         secureStore.writeAccountsBlob(array.toString())
     }
 
-    fun autoLoginOnLaunch(): Boolean = secureStore.autoLoginOnLaunch()
+    fun checkOnLaunch(): Boolean = secureStore.checkOnLaunch()
 
-    fun setAutoLoginOnLaunch(enabled: Boolean) = secureStore.setAutoLoginOnLaunch(enabled)
+    fun setCheckOnLaunch(enabled: Boolean) = secureStore.setCheckOnLaunch(enabled)
 
     private fun toJson(account: Account): JSONObject = JSONObject().apply {
         put("id", account.id)
@@ -37,6 +37,7 @@ class AccountRepository(context: Context) {
         put("profileName", account.profileName)
         put("password", account.password)
         put("enabled", account.enabled)
+        put("loginPaused", account.loginPaused)
         put("state", account.state.name)
         put("stateMessage", account.stateMessage)
         put("lastCheckedAt", account.lastCheckedAt)
@@ -57,6 +58,7 @@ class AccountRepository(context: Context) {
             profileName = json.optString("profileName"),
             password = json.optString("password"),
             enabled = json.optBoolean("enabled", true),
+            loginPaused = json.optBoolean("loginPaused", false),
             session = Session(
                 cookies = sessionJson.optString("cookies"),
                 userId = sessionJson.optString("userId"),

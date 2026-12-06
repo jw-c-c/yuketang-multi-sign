@@ -25,10 +25,10 @@ class SecureStore(context: Context) {
         }
     }
 
-    fun autoLoginOnLaunch(): Boolean = prefs.getBoolean(KEY_AUTO_LOGIN, true)
+    fun checkOnLaunch(): Boolean = prefs.getBoolean(KEY_CHECK_ON_LAUNCH, true)
 
-    fun setAutoLoginOnLaunch(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_AUTO_LOGIN, enabled).apply()
+    fun setCheckOnLaunch(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_CHECK_ON_LAUNCH, enabled).apply()
     }
 
     private fun encrypt(plain: String): String {
@@ -73,7 +73,7 @@ class SecureStore(context: Context) {
     private companion object {
         const val PREFS_NAME = "secure_accounts"
         const val KEY_ACCOUNTS = "accounts_v1"
-        const val KEY_AUTO_LOGIN = "auto_login_on_launch"
+        const val KEY_CHECK_ON_LAUNCH = "auto_login_on_launch" // Preserve the existing on/off preference.
         const val KEY_ALIAS = "yuketang_multi_accounts_key"
         const val ANDROID_KEYSTORE = "AndroidKeyStore"
         const val TRANSFORMATION = "AES/GCM/NoPadding"

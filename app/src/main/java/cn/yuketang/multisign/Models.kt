@@ -19,6 +19,7 @@ enum class SessionState(val label: String) {
     UNKNOWN("未检查"),
     VALID("登录有效"),
     INVALID("登录失效"),
+    SIGNED_OUT("已退出"),
     LOGGING_IN("登录中"),
     NEEDS_QR("需要补登"),
     NETWORK_ERROR("网络错误")
@@ -45,10 +46,25 @@ data class Account(
     val state: SessionState = SessionState.UNKNOWN,
     val stateMessage: String = "",
     val lastCheckedAt: Long = 0L,
-    val profileName: String = ""
+    val profileName: String = "",
+    val loginPaused: Boolean = false
 ) {
     val title: String
         get() = displayName.ifBlank { profileName.ifBlank { maskIdentifier(identifier) } }
+
+    val hasSavedCredentials: Boolean get() = identifier.isNotBlank() && password.isNotBlank()
+    val participatesInBatch: Boolean get() = enabled && !loginPaused
+    val hasUsableSession: Boolean
+        get() = participatesInBatch && session.hasSession && state == SessionState.VALID
+
+    // Keep only the verified identity, never the revoked/expired cookie.
+    fun clearSession(signedOut: Boolean, message: String, checkedAt: Long): Account = copy(
+        session = Session(userId = session.userId),
+        state = if (signedOut) SessionState.SIGNED_OUT else SessionState.INVALID,
+        loginPaused = signedOut || loginPaused,
+        stateMessage = message,
+        lastCheckedAt = checkedAt
+    )
 
     override fun toString(): String =
         "Account(id=$id, region=$region, identifier=${maskIdentifier(identifier)}, state=$state)"
@@ -62,7 +78,7 @@ data class AccountResult(
 )
 
 data class QrLoginState(
-    val accountId: String,
+    val accountId: String?,
     val accountTitle: String,
     val qrContent: String = "",
     val status: String = "正在获取登录二维码…",
@@ -122,6 +138,9 @@ internal fun cookieValue(cookies: String, name: String): String? = cookies.split
     .map { it.substringAfter('=', "").trim() }
     .lastOrNull()
     ?.takeIf { it.isNotEmpty() }
+
+internal fun selectVerifiedAccounts(accounts: List<Account>, verifiedIds: Set<String>): List<Account> =
+    accounts.filter { it.id in verifiedIds && it.hasUsableSession }
 
 fun maskIdentifier(value: String): String {
     if (value.isBlank()) return "未命名账号"
