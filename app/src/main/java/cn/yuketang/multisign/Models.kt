@@ -1,0 +1,129 @@
+package cn.yuketang.multisign
+
+import org.json.JSONObject
+import java.util.UUID
+
+enum class Region(val host: String, val label: String) {
+    STANDARD("www.yuketang.cn", "标准雨课堂"),
+    HETANG("pro.yuketang.cn", "荷塘雨课堂"),
+    CHANGJIANG("changjiang.yuketang.cn", "长江雨课堂"),
+    HUANGHE("huanghe.yuketang.cn", "黄河雨课堂");
+
+    companion object {
+        fun fromHost(host: String): Region = entries.firstOrNull { it.host == host } ?: STANDARD
+        fun fromName(name: String): Region = entries.firstOrNull { it.name == name } ?: STANDARD
+    }
+}
+
+enum class SessionState(val label: String) {
+    UNKNOWN("未检查"),
+    VALID("登录有效"),
+    INVALID("登录失效"),
+    LOGGING_IN("登录中"),
+    NEEDS_QR("需要补登"),
+    NETWORK_ERROR("网络错误")
+}
+
+data class Session(
+    val cookies: String = "",
+    val userId: String = "",
+    val auth: String = "",
+    val savedAt: Long = 0L
+) {
+    val hasSession: Boolean get() = cookies.contains("sessionid=", ignoreCase = true)
+}
+
+data class Account(
+    val id: String = UUID.randomUUID().toString(),
+    val region: Region = Region.STANDARD,
+    val identifier: String,
+    val displayName: String = "",
+    val password: String = "",
+    val enabled: Boolean = true,
+    val session: Session = Session(),
+    val state: SessionState = SessionState.UNKNOWN,
+    val stateMessage: String = "",
+    val lastCheckedAt: Long = 0L
+) {
+    val title: String
+        get() = displayName.ifBlank { maskIdentifier(identifier) }
+
+    override fun toString(): String =
+        "Account(id=$id, region=$region, identifier=${maskIdentifier(identifier)}, state=$state)"
+}
+
+data class AccountResult(
+    val accountId: String,
+    val title: String,
+    val success: Boolean,
+    val message: String
+)
+
+data class QrLoginState(
+    val accountId: String,
+    val accountTitle: String,
+    val qrContent: String,
+    val token: String,
+    val status: String = "请使用微信扫码"
+)
+
+data class ApiResult(
+    val ok: Boolean,
+    val status: Int,
+    val message: String,
+    val json: JSONObject? = null,
+    val cookies: String? = null,
+    val headerAuth: String = ""
+)
+
+data class LoginResult(
+    val success: Boolean,
+    val message: String,
+    val displayName: String = "",
+    val session: Session? = null,
+    val needsQr: Boolean = false
+)
+
+data class ValidationResult(
+    val valid: Boolean,
+    val invalid: Boolean,
+    val message: String,
+    val displayName: String = ""
+)
+
+data class ScanOutcome(
+    val success: Boolean,
+    val message: String,
+    val cookies: String? = null
+)
+
+data class QrTicket(
+    val qrContent: String,
+    val token: String,
+    val issuedAt: Long = System.currentTimeMillis()
+)
+
+data class QrPollResult(
+    val success: Boolean,
+    val pending: Boolean,
+    val message: String,
+    val userId: String = "",
+    val auth: String = "",
+    val displayName: String = "",
+    val needsQr: Boolean = false
+)
+
+fun maskIdentifier(value: String): String {
+    if (value.isBlank()) return "未命名账号"
+    return when {
+        value.contains('@') -> {
+            val parts = value.split('@', limit = 2)
+            val local = parts[0]
+            val masked = if (local.length <= 2) "**" else local.take(2) + "***"
+            "$masked@${parts.getOrElse(1) { "" }}"
+        }
+        value.length >= 7 -> value.take(3) + "****" + value.takeLast(4)
+        else -> value
+    }
+}
+

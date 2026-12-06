@@ -1,0 +1,16 @@
+.gradle/
+.idea/
+local.properties
+*.iml
+app/build/
+build/
+_analysis/
+_tools/
+_triage_tmp/
+reference/
+*.jks
+*.keystore
+*.apk
+*.zip
+.DS_Store
+
