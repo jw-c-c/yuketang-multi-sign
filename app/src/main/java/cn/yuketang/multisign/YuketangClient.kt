@@ -537,7 +537,7 @@ private fun ApiResult.passwordFailureAt(step: String): String {
     if (status == 0) return failureAt(step)
     // Do not surface raw server text in case it includes sensitive request fields.
     val code = readCode(json)?.takeIf { it != 0 }?.let { "，业务码 $it" }.orEmpty()
-    return "$step 失败（HTTP $status$code）"
+    return "${step}失败（HTTP $status$code）"
 }
 
 private fun readCode(json: JSONObject?): Int? {
