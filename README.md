@@ -16,7 +16,7 @@
 
 ## 使用方法
 
-1. 在 GitHub Actions 的 `Build and verify APK` 运行完成后，下载 `yuketang-multi-debug-apk`。
+1. 到 GitHub **Releases** 的预发行版下载 `.apk`。也可在对应 GitHub Actions 运行中下载 `yuketang-multi-debug-apk`。
 2. 安装 APK，添加多个账号并选择正确区域。
 3. 点击“一键全部登录”。密码登录失败或触发验证码时，使用对应账号的“扫码补登”。
 4. 点击“扫码并同时为全部账号签到”，扫描教师展示的课堂二维码。
@@ -43,6 +43,8 @@
 - `apksigner verify --verbose --print-certs`
 - `aapt dump badging`
 - 生成 SHA-256
+
+推送到 `main` 或手动运行工作流时，只有构建和验证成功才发布 `v<版本>-pre.<运行序号>.<尝试次数>`，附 APK 和 SHA-256。它不会被标记为正式最新版。
 
 本机不需要安装 Android SDK 或执行编译。
 

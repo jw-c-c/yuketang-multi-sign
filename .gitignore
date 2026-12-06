@@ -4,6 +4,7 @@ local.properties
 *.iml
 app/build/
 build/
+artifacts/
 _analysis/
 _tools/
 _triage_tmp/
