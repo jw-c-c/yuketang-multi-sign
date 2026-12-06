@@ -186,7 +186,7 @@ class YuketangClient {
             return checkInWithShortCode(account, raw)
         }
         if (raw.matches(Regex("^[A-Za-z0-9]{6}$"))) {
-            val result = joinClassroom(account, raw, account.session.cookies)
+            val result = joinClassroom(account.region, raw, account.session.cookies)
             return ScanOutcome(result.ok, result.message, mergeCookies(account.session.cookies, result.cookies))
         }
         if (!account.session.hasSession) return ScanOutcome(false, "账号尚未登录")
