@@ -65,6 +65,10 @@ class LoginTest {
     @Test
     fun http500SuggestsUserConfirmedLoginWithoutReusingStaleCookies() = runBlocking {
         val client = fakeClient { request ->
+            assertEquals("Android", request.header("User-Agent"))
+            assertEquals("ykt", request.header("xtbz"))
+            assertEquals("app", request.header("x-client"))
+            assertEquals("client=app", request.header("xtua"))
             assertNull(request.header("Cookie"))
             assertNull(request.header("X-CSRFToken"))
             request.respond(500, """{"code":50202,"msg":"fixture-private-value"}""")

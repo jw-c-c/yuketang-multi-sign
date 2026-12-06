@@ -27,7 +27,7 @@ class YuketangClient internal constructor(private val client: OkHttpClient) {
         .build())
 
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
-    private val userAgent =
+    private val browserUserAgent =
         "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
@@ -55,7 +55,10 @@ class YuketangClient internal constructor(private val client: OkHttpClient) {
             put("hcaptchaToken", "")
         }
 
-        val response = postJson(account.region, "/api/v3/user/login/app", body, "", httpClient = loginClient)
+        val response = postJson(
+            account.region, "/api/v3/user/login/app", body, "",
+            httpClient = loginClient, userAgent = "Android"
+        )
         val json = response.json
         if (response.status == 0) {
             return LoginResult(false, response.failureAt("提交密码登录请求"))
@@ -69,7 +72,8 @@ class YuketangClient internal constructor(private val client: OkHttpClient) {
         }
 
         if (!response.ok || !isBusinessSuccess(json)) {
-            val needsQr = containsVerificationHint(response.message) || readCode(json) in setOf(50201, 50202)
+            val code = readCode(json)
+            val needsQr = containsVerificationHint(response.message) || code == 50201 || code == 50202
             val failure = response.passwordFailureAt("提交密码登录请求")
             val hint = if (needsQr) "。可在官方登录页完成验证，或改用扫码登录。" else ""
             return LoginResult(false, failure + hint, needsQr = needsQr)
@@ -439,17 +443,18 @@ class YuketangClient internal constructor(private val client: OkHttpClient) {
         body: JSONObject,
         cookies: String,
         referer: String = "${base(region)}/web",
-        httpClient: OkHttpClient = client
+        httpClient: OkHttpClient = client,
+        userAgent: String = browserUserAgent
     ): ApiResult {
         val request = Request.Builder()
             .url(base(region) + path)
-            .headers(baseHeaders(cookies, referer))
+            .headers(baseHeaders(cookies, referer, userAgent))
             .post(body.toString().toRequestBody(jsonMedia))
             .build()
         return execute(request, httpClient)
     }
 
-    private fun baseHeaders(cookies: String, referer: String): Headers {
+    private fun baseHeaders(cookies: String, referer: String, userAgent: String = browserUserAgent): Headers {
         val builder = Headers.Builder()
             .add("Accept", "application/json, text/plain, */*")
             .add("Accept-Language", "zh-CN,zh;q=0.9")
