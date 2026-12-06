@@ -1,8 +1,10 @@
 package cn.yuketang.multisign
 
 import android.net.Uri
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.Cookie
 import okhttp3.FormBody
 import okhttp3.Headers
 import okhttp3.MediaType.Companion.toMediaType
@@ -14,21 +16,23 @@ import org.json.JSONObject
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
-class YuketangClient {
+class YuketangClient internal constructor(private val client: OkHttpClient) {
+    constructor() : this(OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
+        .writeTimeout(25, TimeUnit.SECONDS)
+        .callTimeout(30, TimeUnit.SECONDS)
+        .build())
+
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
     private val userAgent =
         "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
-        .writeTimeout(25, TimeUnit.SECONDS)
-        .callTimeout(30, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .build()
+    // Never forward a password or a QR exchange credential via an HTTP redirect.
+    private val loginClient = client.newBuilder().followRedirects(false).build()
 
-    private val longPollClient = client.newBuilder()
+    private val longPollClient = loginClient.newBuilder()
         .readTimeout(40, TimeUnit.SECONDS)
         .callTimeout(40, TimeUnit.SECONDS)
         .build()
@@ -49,10 +53,17 @@ class YuketangClient {
             put("hcaptchaToken", "")
         }
 
-        val response = postJson(account.region, "/api/v3/user/login/app", body, account.session.cookies)
+        val response = postJson(account.region, "/api/v3/user/login/app", body, "", httpClient = loginClient)
         val json = response.json
         if (response.status == 0) {
             return LoginResult(false, response.message, needsQr = false)
+        }
+        if (response.status in 500..599) {
+            return LoginResult(
+                false,
+                "密码登录接口返回 HTTP ${response.status}，无法判断密码是否正确。请确认区域，或尝试扫码补登。",
+                needsQr = true
+            )
         }
 
         val success = response.ok && isBusinessSuccess(json)
@@ -65,22 +76,25 @@ class YuketangClient {
         }
 
         var cookies = mergeCookies("", response.cookies)
-        if (!cookies.contains("sessionid=", ignoreCase = true)) {
+        if (cookieValue(cookies, "sessionid") == null) {
             val sessionId = findString(json, setOf("sessionid", "session_id"))
             if (!sessionId.isNullOrBlank()) cookies = mergeCookiePair(cookies, "sessionid", sessionId)
         }
 
-        val userId = findString(json, setOf("UserID", "userId", "user_id", "id")).orEmpty()
+        val userId = findString(json, setOf("UserID", "userId", "user_id")).orEmpty()
         val auth = findString(json, setOf("Auth", "auth")).orEmpty()
-        if (!cookies.contains("sessionid=", ignoreCase = true) && userId.isNotBlank() && auth.isNotBlank()) {
+        if (cookieValue(cookies, "sessionid") == null && userId.isNotBlank() && auth.isNotBlank()) {
             val exchange = exchangeWebLogin(account.region, userId, auth)
-            if (exchange.status > 0 && exchange.ok) {
+            if (exchange.isLoginExchangeResponse()) {
                 cookies = exchange.cookies.orEmpty()
+            } else {
+                return LoginResult(false, exchange.failureAt("建立密码登录会话"), needsQr = true)
             }
         }
 
-        if (!cookies.contains("sessionid=", ignoreCase = true)) {
-            return LoginResult(false, response.message.ifBlank { "登录成功但服务器未返回 sessionid" }, needsQr = true)
+        val session = Session(cookies, userId, System.currentTimeMillis())
+        if (!session.hasSession) {
+            return LoginResult(false, "密码已确认，但服务器未返回可用会话。请尝试扫码补登。", needsQr = true)
         }
 
         val name = fetchDisplayName(account.region, cookies)
@@ -88,41 +102,49 @@ class YuketangClient {
             success = true,
             message = "密码登录成功",
             displayName = name,
-            session = Session(cookies, userId, auth, System.currentTimeMillis())
+            session = session
         )
     }
 
-    suspend fun validateSession(account: Account): ValidationResult {
-        if (!account.session.hasSession) {
+    suspend fun validateSession(account: Account): ValidationResult = validateSession(account.region, account.session)
+
+    private suspend fun validateSession(region: Region, session: Session): ValidationResult {
+        if (!session.hasSession) {
             return ValidationResult(false, true, "没有保存的 session")
         }
-        val first = getJson(account.region, "/v2/api/web/userinfo", account.session.cookies)
-        if (first.status == 0) {
-            return ValidationResult(false, false, first.message)
+        val first = getJson(region, "/v2/api/web/userinfo", session.cookies, httpClient = loginClient)
+        if (first.status == 0 || first.status in 500..599) {
+            return ValidationResult(false, false, first.failureAt("检查登录态"))
         }
         if (isInvalidResponse(first)) {
             return ValidationResult(false, true, authErrorMessage(first))
         }
         if (first.ok && isBusinessSuccess(first.json)) {
-            val name = findName(first.json).orEmpty()
-            if (first.json != null) return ValidationResult(true, false, "登录有效", name)
+            return validSession(first, session)
         }
 
-        val fallback = getJson(account.region, "/api/v3/user/basic-info", account.session.cookies)
-        if (fallback.status == 0) return ValidationResult(false, false, fallback.message)
+        val fallback = getJson(region, "/api/v3/user/basic-info", session.cookies, httpClient = loginClient)
+        if (fallback.status == 0 || fallback.status in 500..599) {
+            return ValidationResult(false, false, fallback.failureAt("检查登录态"))
+        }
         if (isInvalidResponse(fallback)) {
             return ValidationResult(false, true, authErrorMessage(fallback))
         }
         if (fallback.ok && isBusinessSuccess(fallback.json)) {
-            return ValidationResult(true, false, "登录有效", findName(fallback.json).orEmpty())
+            return validSession(fallback, session)
         }
-        return ValidationResult(false, false, fallback.message.ifBlank { first.message })
+        return ValidationResult(false, false, fallback.failureAt("检查登录态"))
+    }
+
+    private fun validSession(response: ApiResult, session: Session): ValidationResult {
+        val cookies = mergeCookies(session.cookies, response.cookies)
+        return ValidationResult(true, false, "登录有效", findName(response.json).orEmpty(), session.copy(cookies = cookies))
     }
 
     suspend fun requestQrTicket(region: Region): Result<QrTicket> {
-        val response = getJson(region, "/api/v3/user/login/app-web-pre-info", "", referer = "${base(region)}/web")
+        val response = getJson(region, "/api/v3/user/login/app-web-pre-info", "", httpClient = loginClient)
         if (response.status == 0 || !response.ok || !isBusinessSuccess(response.json)) {
-            return Result.failure(IOException(response.message.ifBlank { "获取登录二维码失败" }))
+            return Result.failure(IOException(response.failureAt("获取登录二维码")))
         }
         val data = response.json?.optJSONObject("data")
         val content = data?.optString("qrContent").orEmpty()
@@ -141,42 +163,60 @@ class YuketangClient {
             body = body,
             cookies = "",
             referer = "${base(region)}/web",
-            useLongPoll = true
+            httpClient = longPollClient
         )
-        if (response.status == 0) return QrPollResult(false, true, response.message)
+        if (response.status == 0) {
+            return QrPollResult(false, true, "未收到确认，请在微信中确认登录；正在继续等待…")
+        }
+        if (!response.ok) {
+            return QrPollResult(false, false, response.failureAt("等待扫码确认"))
+        }
 
         val code = readCode(response.json)
-        if (response.ok && code == 0) {
+        if (code == 0) {
             val data = response.json?.optJSONObject("data")
             val userId = findString(data, setOf("UserID", "userId", "user_id")).orEmpty()
             val auth = findString(data, setOf("Auth", "auth")).orEmpty()
             val name = findName(data).orEmpty()
-            if (userId.isBlank() || auth.isBlank()) {
-                return QrPollResult(false, false, "扫码已确认，但缺少 UserID/Auth")
+            val cookies = response.cookies.orEmpty()
+            if (cookieValue(cookies, "sessionid") == null && (userId.isBlank() || auth.isBlank())) {
+                return QrPollResult(false, false, "扫码已确认，但服务器没有返回可用的会话或登录凭据")
             }
-            return QrPollResult(true, false, "扫码成功", userId, auth, name)
+            return QrPollResult(true, false, "扫码成功", userId, auth, name, cookies)
         }
         if (code == 50201 || code == 50202) {
-            return QrPollResult(false, false, response.message.ifBlank { "扫码后需要额外安全验证" }, needsQr = true)
+            return QrPollResult(false, false, "平台要求额外安全验证，请在雨课堂或微信内完成后重试")
         }
-        return QrPollResult(false, false, response.message.ifBlank { "二维码尚未确认" })
+        return QrPollResult(false, true, "等待扫码并在微信中确认登录…")
     }
 
     suspend fun completeQrLogin(region: Region, poll: QrPollResult): LoginResult {
-        val exchange = exchangeWebLogin(region, poll.userId, poll.auth)
-        if (exchange.status == 0) return LoginResult(false, exchange.message, needsQr = true)
-        if (!exchange.ok) return LoginResult(false, exchange.message.ifBlank { "换取 session 失败" }, needsQr = true)
-        val cookies = exchange.cookies.orEmpty()
-        if (!cookies.contains("sessionid=", ignoreCase = true)) {
-            return LoginResult(false, "扫码成功但未取得 sessionid", needsQr = true)
+        val directSession = Session(poll.cookies, poll.userId, System.currentTimeMillis())
+        if (directSession.hasSession) {
+            // The confirmation response can issue a session without a second login request.
+            return verifyQrSession(region, directSession, poll.displayName)
         }
-        val name = poll.displayName.ifBlank { fetchDisplayName(region, cookies) }
-        return LoginResult(
-            true,
-            "扫码登录成功",
-            name,
-            Session(cookies, poll.userId, poll.auth, System.currentTimeMillis())
-        )
+        if (poll.userId.isBlank() || poll.auth.isBlank()) {
+            return LoginResult(false, "服务器未建立扫码登录会话", needsQr = true)
+        }
+        val exchange = exchangeWebLogin(region, poll.userId, poll.auth)
+        if (!exchange.isLoginExchangeResponse()) {
+            return LoginResult(false, exchange.failureAt("建立扫码登录会话"), needsQr = true)
+        }
+        val session = directSession.copy(cookies = mergeCookies(poll.cookies, exchange.cookies))
+        return verifyQrSession(region, session, poll.displayName)
+    }
+
+    private suspend fun verifyQrSession(region: Region, session: Session, name: String): LoginResult {
+        if (!session.hasSession) {
+            return LoginResult(false, "扫码已确认，但服务器未返回可用会话", needsQr = true)
+        }
+        val validation = validateSession(region, session)
+        return if (validation.valid) {
+            LoginResult(true, "扫码登录成功", validation.displayName.ifBlank { name }, validation.session)
+        } else {
+            LoginResult(false, "扫码已确认，但会话未通过校验：${validation.message}", needsQr = true)
+        }
     }
 
     suspend fun scanAndCheckIn(account: Account, payload: String): ScanOutcome {
@@ -354,7 +394,8 @@ class YuketangClient {
             .headers(baseHeaders("", "${base(region)}/web?next=/v2/web/index&type=3"))
             .post(form)
             .build()
-        return execute(request)
+        // A 302/303 can carry the session on the original response before navigation.
+        return execute(request, loginClient)
     }
 
     private suspend fun fetchDisplayName(region: Region, cookies: String): String {
@@ -368,14 +409,15 @@ class YuketangClient {
         region: Region,
         path: String,
         cookies: String,
-        referer: String = "${base(region)}/web"
+        referer: String = "${base(region)}/web",
+        httpClient: OkHttpClient = client
     ): ApiResult {
         val request = Request.Builder()
             .url(base(region) + path)
             .headers(baseHeaders(cookies, referer))
             .get()
             .build()
-        return execute(request)
+        return execute(request, httpClient)
     }
 
     private suspend fun postJson(
@@ -384,14 +426,14 @@ class YuketangClient {
         body: JSONObject,
         cookies: String,
         referer: String = "${base(region)}/web",
-        useLongPoll: Boolean = false
+        httpClient: OkHttpClient = client
     ): ApiResult {
         val request = Request.Builder()
             .url(base(region) + path)
             .headers(baseHeaders(cookies, referer))
             .post(body.toString().toRequestBody(jsonMedia))
             .build()
-        return execute(request, useLongPoll)
+        return execute(request, httpClient)
     }
 
     private fun baseHeaders(cookies: String, referer: String): Headers {
@@ -408,10 +450,10 @@ class YuketangClient {
         return builder.build()
     }
 
-    private suspend fun execute(request: Request, useLongPoll: Boolean = false): ApiResult =
+    private suspend fun execute(request: Request, httpClient: OkHttpClient = client): ApiResult =
         withContext(Dispatchers.IO) {
             try {
-                (if (useLongPoll) longPollClient else client).newCall(request).execute().use { response ->
+                httpClient.newCall(request).execute().use { response ->
                     val text = response.body?.string().orEmpty()
                     val json = text.takeIf { it.isNotBlank() }?.let {
                         runCatching { JSONObject(it) }.getOrNull()
@@ -424,11 +466,13 @@ class YuketangClient {
                         status = response.code,
                         message = message,
                         json = json,
-                        cookies = collectCookies(response),
+                        cookies = if (response.request.url.host == request.url.host) collectCookies(response) else null,
                         headerAuth = response.header("Set-Auth")
                             ?: response.header("Set-Auth".lowercase()).orEmpty()
                     )
                 }
+            } catch (error: CancellationException) {
+                throw error
             } catch (error: IOException) {
                 ApiResult(false, 0, "网络错误: ${error.message ?: error.javaClass.simpleName}")
             } catch (error: Exception) {
@@ -437,11 +481,16 @@ class YuketangClient {
         }
 
     private fun collectCookies(response: okhttp3.Response): String? {
-        val values = response.headers.values("Set-Cookie")
-        if (values.isEmpty()) return null
-        var result = ""
-        values.forEach { header -> result = applySetCookieHeader(result, header) }
-        return result.ifBlank { null }
+        val url = response.request.url
+        val origin = url.newBuilder().encodedPath("/").query(null).build()
+        val now = System.currentTimeMillis()
+        return Cookie.parseAll(url, response.headers)
+            .filter { it.matches(origin) }
+            .associateBy { it.name.lowercase() }
+            .values
+            .filter { it.expiresAt > now && it.value.isNotEmpty() }
+            .joinToString("; ") { "${it.name}=${it.value}" }
+            .ifBlank { null }
     }
 
     private fun base(region: Region): String = "https://${region.host}"
@@ -456,9 +505,14 @@ class YuketangClient {
         }
     }
 
-    private companion object {
-        const val MAX_DEPTH = 6
-    }
+}
+
+private fun ApiResult.isLoginExchangeResponse(): Boolean = ok || status == 302 || status == 303
+
+private fun ApiResult.failureAt(step: String): String = when {
+    status == 0 -> "$step 失败：网络请求未完成"
+    !ok -> "$step 失败（HTTP $status）"
+    else -> "$step 失败：未收到预期的成功响应"
 }
 
 private fun readCode(json: JSONObject?): Int? {
@@ -521,7 +575,7 @@ private fun authErrorMessage(result: ApiResult): String =
 private fun findName(value: Any?): String? {
     return findString(
         value,
-        setOf("name", "realname", "realName", "nickname", "userName", "user_name")
+        setOf("Name", "name", "realname", "realName", "nickname", "userName", "user_name")
     )
 }
 
@@ -549,17 +603,6 @@ private fun findString(value: Any?, keys: Set<String>, depth: Int = 0): String? 
     return null
 }
 
-private fun applySetCookieHeader(existing: String, header: String): String {
-    val firstPair = header.substringBefore(';').trim()
-    val name = firstPair.substringBefore('=', "").trim()
-    val value = firstPair.substringAfter('=', "").trim()
-    if (name.isBlank()) return existing
-    val expired = header.lowercase().contains("max-age=0") ||
-        header.lowercase().contains("expires=thu, 01 jan 1970")
-    if (expired) return removeCookie(existing, name)
-    return mergeCookiePair(existing, name, value)
-}
-
 private fun mergeCookies(existing: String, incoming: String?): String {
     if (incoming.isNullOrBlank()) return existing
     var result = existing
@@ -583,29 +626,5 @@ private fun mergeCookiePair(existing: String, name: String, value: String): Stri
     }
     pairs[name] = value
     return pairs.entries.joinToString("; ") { "${it.key}=${it.value}" }
-}
-
-private fun removeCookie(existing: String, name: String): String {
-    val pairs = linkedMapOf<String, String>()
-    existing.split(';').forEach { part ->
-        val pair = part.trim()
-        if (pair.contains('=')) {
-            val key = pair.substringBefore('=').trim()
-            if (!key.equals(name, ignoreCase = true)) {
-                pairs[key] = pair.substringAfter('=', "").trim()
-            }
-        }
-    }
-    return pairs.entries.joinToString("; ") { "${it.key}=${it.value}" }
-}
-
-private fun cookieValue(cookies: String, name: String): String? {
-    cookies.split(';').forEach { part ->
-        val pair = part.trim()
-        if (pair.substringBefore('=').equals(name, ignoreCase = true)) {
-            return pair.substringAfter('=', "").trim().ifBlank { null }
-        }
-    }
-    return null
 }
 

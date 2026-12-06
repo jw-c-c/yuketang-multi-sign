@@ -27,10 +27,11 @@ enum class SessionState(val label: String) {
 data class Session(
     val cookies: String = "",
     val userId: String = "",
-    val auth: String = "",
     val savedAt: Long = 0L
 ) {
-    val hasSession: Boolean get() = cookies.contains("sessionid=", ignoreCase = true)
+    val hasSession: Boolean get() = cookieValue(cookies, "sessionid") != null
+
+    override fun toString(): String = "Session(hasSession=$hasSession, savedAt=$savedAt)"
 }
 
 data class Account(
@@ -43,10 +44,11 @@ data class Account(
     val session: Session = Session(),
     val state: SessionState = SessionState.UNKNOWN,
     val stateMessage: String = "",
-    val lastCheckedAt: Long = 0L
+    val lastCheckedAt: Long = 0L,
+    val profileName: String = ""
 ) {
     val title: String
-        get() = displayName.ifBlank { maskIdentifier(identifier) }
+        get() = displayName.ifBlank { profileName.ifBlank { maskIdentifier(identifier) } }
 
     override fun toString(): String =
         "Account(id=$id, region=$region, identifier=${maskIdentifier(identifier)}, state=$state)"
@@ -62,9 +64,9 @@ data class AccountResult(
 data class QrLoginState(
     val accountId: String,
     val accountTitle: String,
-    val qrContent: String,
-    val token: String,
-    val status: String = "请使用微信扫码"
+    val qrContent: String = "",
+    val status: String = "正在获取登录二维码…",
+    val saving: Boolean = false
 )
 
 data class ApiResult(
@@ -88,7 +90,8 @@ data class ValidationResult(
     val valid: Boolean,
     val invalid: Boolean,
     val message: String,
-    val displayName: String = ""
+    val displayName: String = "",
+    val session: Session? = null
 )
 
 data class ScanOutcome(
@@ -110,8 +113,15 @@ data class QrPollResult(
     val userId: String = "",
     val auth: String = "",
     val displayName: String = "",
-    val needsQr: Boolean = false
+    val cookies: String = ""
 )
+
+internal fun cookieValue(cookies: String, name: String): String? = cookies.splitToSequence(';')
+    .map { it.trim() }
+    .filter { it.substringBefore('=', "").equals(name, ignoreCase = true) }
+    .map { it.substringAfter('=', "").trim() }
+    .lastOrNull()
+    ?.takeIf { it.isNotEmpty() }
 
 fun maskIdentifier(value: String): String {
     if (value.isBlank()) return "未命名账号"

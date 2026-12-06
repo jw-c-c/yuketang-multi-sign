@@ -29,8 +29,9 @@
 
 1. `GET /api/v3/user/login/app-web-pre-info` 获取 `data.qrContent` 和 `data.token`。二维码有效期约 5 分钟。
 2. 将 `qrContent` 渲染成二维码，用微信确认。
-3. `POST /api/v3/user/login/app-web-login`，JSON `{"token":"..."}`。这是长轮询；成功返回 `UserID`、`Auth`。
-4. `POST /pc/web_login`，表单 `UserID=...&Auth=...`，获取完整 Cookie，至少包含 `sessionid` 和 `csrftoken`。
+3. `POST /api/v3/user/login/app-web-login`，JSON `{"token":"..."}`。这是长轮询；确认响应可能直接发放会话 Cookie。若已返回会话，不再重复换取。
+4. 只有确认响应未返回会话且提供了 `UserID`、`Auth`，才走现有 `/pc/web_login` 兼容分支。检查该响应的 Cookie（包括重定向响应）；不自动转发登录凭据。
+5. 校验会话，再加密写入对应账号；成功写入后才提示“会话已保存”。扫码凭据不保存。
 
 旧版兼容链路是 `wss://<host>/wsapp/`，先发 `requestlogin`，再用同样的 `UserID/Auth` 换 Cookie。
 
@@ -49,6 +50,8 @@ APK AOT 字符串池恢复了 `/api/v3/user/login/app` 的字段：`mobile_numbe
 ```
 
 邮箱账号把 `mobile_number` 换成 `e-mail`。该接口可能返回 hCaptcha、TOTP、身份绑定或风控要求，因此本项目始终保留微信扫码补登入口。
+
+公开参考实现使用网页扫码登录，不能用其网页 User-Agent 证明 App 密码接口的必填请求头。收到 HTTP 5xx 时保留错误阶段和状态码，不标记为密码错误，也不轮换客户端标识重试。
 
 ## 登录态验证
 

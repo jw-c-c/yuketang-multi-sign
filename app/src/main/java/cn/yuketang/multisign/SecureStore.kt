@@ -20,7 +20,9 @@ class SecureStore(context: Context) {
     }
 
     fun writeAccountsBlob(plain: String) {
-        prefs.edit().putString(KEY_ACCOUNTS, encrypt(plain)).apply()
+        check(prefs.edit().putString(KEY_ACCOUNTS, encrypt(plain)).commit()) {
+            "Could not persist encrypted account data"
+        }
     }
 
     fun autoLoginOnLaunch(): Boolean = prefs.getBoolean(KEY_AUTO_LOGIN, true)

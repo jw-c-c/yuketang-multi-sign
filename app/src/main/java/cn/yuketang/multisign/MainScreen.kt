@@ -91,6 +91,11 @@ fun MainScreen(state: UiState, viewModel: MainViewModel) {
     var editingAccountId by remember { mutableStateOf<String?>(null) }
     var deletingAccountId by remember { mutableStateOf<String?>(null) }
     var manualCode by remember { mutableStateOf("") }
+    val operationsBusy = state.busy || state.accountWritePending
+    val openAddAccount = {
+        viewModel.clearAccountEditError()
+        showAddDialog = true
+    }
 
     val scanner = rememberLauncherForActivityResult(ScanContract()) { result ->
         result.contents?.takeIf { it.isNotBlank() }?.let(viewModel::scanAndCheckIn)
@@ -124,7 +129,7 @@ fun MainScreen(state: UiState, viewModel: MainViewModel) {
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
-                        Text("正在处理，请勿关闭应用", color = Muted)
+                        Text("正在处理…", color = Muted)
                     }
                 }
             }
@@ -137,7 +142,7 @@ fun MainScreen(state: UiState, viewModel: MainViewModel) {
 
             item {
                 PrimaryActions(
-                    busy = state.busy,
+                    busy = operationsBusy,
                     onLoginAll = viewModel::loginAll,
                     onCheckAll = viewModel::checkAll,
                     onScan = { scanner.launch(scanOptions) }
@@ -147,7 +152,7 @@ fun MainScreen(state: UiState, viewModel: MainViewModel) {
             item {
                 ManualCodeCard(
                     code = manualCode,
-                    busy = state.busy,
+                    busy = operationsBusy,
                     onCodeChange = { manualCode = it.filter { ch -> ch.isLetterOrDigit() }.take(6) },
                     onSubmit = {
                         if (manualCode.isNotBlank()) viewModel.scanAndCheckIn(manualCode)
@@ -160,25 +165,32 @@ fun MainScreen(state: UiState, viewModel: MainViewModel) {
                     accountCount = state.accounts.size,
                     autoLogin = state.autoLoginOnLaunch,
                     onAutoLoginChange = viewModel::setAutoLoginOnLaunch,
-                    onAdd = { showAddDialog = true }
+                    onAdd = openAddAccount
                 )
             }
 
             if (state.accounts.isEmpty()) {
                 item {
-                    EmptyAccountsCard(onAdd = { showAddDialog = true })
+                    EmptyAccountsCard(onAdd = openAddAccount)
                 }
             } else {
                 items(state.accounts, key = { it.id }) { account ->
                     AccountCard(
                         account = account,
-                        busy = state.busy,
+                        busy = operationsBusy,
+                        editingEnabled = !state.accountWritePending,
                         onToggle = { viewModel.toggleAccount(account.id, it) },
                         onCheck = { viewModel.checkOne(account.id) },
                         onLogin = { viewModel.loginOne(account.id) },
                         onQrLogin = { viewModel.beginQrLogin(account.id) },
-                        onEdit = { editingAccountId = account.id },
-                        onDelete = { deletingAccountId = account.id }
+                        onEdit = {
+                            viewModel.clearAccountEditError()
+                            editingAccountId = account.id
+                        },
+                        onDelete = {
+                            viewModel.clearAccountEditError()
+                            deletingAccountId = account.id
+                        }
                     )
                 }
             }
@@ -203,11 +215,10 @@ fun MainScreen(state: UiState, viewModel: MainViewModel) {
     if (showAddDialog) {
         AccountEditorDialog(
             existing = null,
+            saving = state.accountWritePending,
+            error = state.accountEditError,
             onDismiss = { showAddDialog = false },
-            onSave = {
-                viewModel.addAccount(it)
-                showAddDialog = false
-            }
+            onSave = { viewModel.addAccount(it) { showAddDialog = false } }
         )
     }
 
@@ -215,27 +226,37 @@ fun MainScreen(state: UiState, viewModel: MainViewModel) {
     if (editing != null) {
         AccountEditorDialog(
             existing = editing,
+            saving = state.accountWritePending,
+            error = state.accountEditError,
             onDismiss = { editingAccountId = null },
-            onSave = {
-                viewModel.updateAccount(it)
-                editingAccountId = null
-            }
+            onSave = { viewModel.updateAccount(it) { editingAccountId = null } }
         )
     }
 
     val deleting = state.accounts.firstOrNull { it.id == deletingAccountId }
     if (deleting != null) {
         AlertDialog(
-            onDismissRequest = { deletingAccountId = null },
+            onDismissRequest = { if (!state.accountWritePending) deletingAccountId = null },
             title = { Text("删除账号") },
-            text = { Text("确定删除 ${deleting.title} 及其本机会话吗？") },
-            confirmButton = {
-                TextButton(onClick = {
-                    viewModel.removeAccount(deleting.id)
-                    deletingAccountId = null
-                }) { Text("删除", color = MaterialTheme.colorScheme.error) }
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("确定删除 ${deleting.title} 及其本机密码和会话吗？")
+                    if (state.accountEditError.isNotBlank()) {
+                        Text(state.accountEditError, color = MaterialTheme.colorScheme.error)
+                    }
+                }
             },
-            dismissButton = { TextButton(onClick = { deletingAccountId = null }) { Text("取消") } }
+            confirmButton = {
+                TextButton(
+                    onClick = { viewModel.removeAccount(deleting.id) { deletingAccountId = null } },
+                    enabled = !state.accountWritePending
+                ) { Text(if (state.accountWritePending) "正在删除…" else "删除") }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingAccountId = null }, enabled = !state.accountWritePending) {
+                    Text("取消")
+                }
+            }
         )
     }
 
@@ -365,6 +386,7 @@ private fun EmptyAccountsCard(onAdd: () -> Unit) {
 private fun AccountCard(
     account: Account,
     busy: Boolean,
+    editingEnabled: Boolean,
     onToggle: (Boolean) -> Unit,
     onCheck: () -> Unit,
     onLogin: () -> Unit,
@@ -426,9 +448,14 @@ private fun AccountCard(
                 Button(onClick = onLogin, enabled = !busy) { Text("登录") }
                 OutlinedButton(onClick = onCheck, enabled = !busy) { Text("检查") }
                 OutlinedButton(onClick = onQrLogin, enabled = !busy) { Text("扫码补登") }
-                TextButton(onClick = onEdit, enabled = !busy) { Text("编辑") }
-                TextButton(onClick = onDelete, enabled = !busy) {
-                    Text("删除", color = MaterialTheme.colorScheme.error)
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End
+            ) {
+                TextButton(onClick = onEdit, enabled = editingEnabled) { Text("编辑") }
+                TextButton(onClick = onDelete, enabled = editingEnabled) {
+                    Text("删除", color = if (editingEnabled) MaterialTheme.colorScheme.error else Color.Unspecified)
                 }
             }
         }
@@ -482,15 +509,24 @@ private fun StatusBanner(message: String, onDismiss: () -> Unit) {
 }
 
 @Composable
-private fun AccountEditorDialog(existing: Account?, onDismiss: () -> Unit, onSave: (Account) -> Unit) {
+private fun AccountEditorDialog(
+    existing: Account?,
+    saving: Boolean,
+    error: String,
+    onDismiss: () -> Unit,
+    onSave: (Account) -> Unit
+) {
     var identifier by remember(existing?.id) { mutableStateOf(existing?.identifier.orEmpty()) }
-    var password by remember(existing?.id) { mutableStateOf(existing?.password.orEmpty()) }
+    var password by remember(existing?.id) { mutableStateOf("") }
     var displayName by remember(existing?.id) { mutableStateOf(existing?.displayName.orEmpty()) }
     var region by remember(existing?.id) { mutableStateOf(existing?.region ?: Region.STANDARD) }
-    var showPassword by remember { mutableStateOf(false) }
+    var showPassword by remember(existing?.id) { mutableStateOf(false) }
+    var clearPassword by remember(existing?.id) { mutableStateOf(false) }
+    val sameIdentity = existing != null && identifier.trim() == existing.identifier && region == existing.region
+    val storedPassword = if (sameIdentity) existing?.password.orEmpty() else ""
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!saving) onDismiss() },
         title = { Text(if (existing == null) "添加账号" else "编辑账号") },
         text = {
             Column(
@@ -503,31 +539,46 @@ private fun AccountEditorDialog(existing: Account?, onDismiss: () -> Unit, onSav
                     value = identifier,
                     onValueChange = { identifier = it.trim() },
                     label = { Text("手机号或邮箱") },
+                    enabled = !saving,
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
                     value = password,
-                    onValueChange = { password = it },
-                    label = { Text("密码（可留空）") },
+                    onValueChange = {
+                        password = it
+                        clearPassword = false
+                        if (it.isEmpty()) showPassword = false
+                    },
+                    label = { Text(if (storedPassword.isNotEmpty() && !clearPassword) "新密码（留空保留）" else "密码（可留空）") },
+                    enabled = !saving,
                     singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
                     visualTransformation = if (showPassword) {
                         VisualTransformation.None
                     } else {
                         PasswordVisualTransformation()
                     },
                     trailingIcon = {
-                        TextButton(onClick = { showPassword = !showPassword }) {
-                            Text(if (showPassword) "隐藏" else "显示")
+                        if (password.isNotEmpty()) {
+                            TextButton(onClick = { showPassword = !showPassword }, enabled = !saving) {
+                                Text(if (showPassword) "隐藏" else "显示")
+                            }
                         }
                     },
                     modifier = Modifier.fillMaxWidth()
                 )
+                if (storedPassword.isNotEmpty() && password.isEmpty()) {
+                    TextButton(onClick = { clearPassword = !clearPassword }, enabled = !saving) {
+                        Text(if (clearPassword) "撤销清除密码" else "清除已存密码")
+                    }
+                }
                 OutlinedTextField(
                     value = displayName,
                     onValueChange = { displayName = it },
                     label = { Text("备注名（可选）") },
+                    enabled = !saving,
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -540,17 +591,22 @@ private fun AccountEditorDialog(existing: Account?, onDismiss: () -> Unit, onSav
                 ) {
                     Region.entries.forEach { option ->
                         if (option == region) {
-                            Button(onClick = { region = option }) { Text(option.label) }
+                            Button(onClick = { region = option }, enabled = !saving) { Text(option.label) }
                         } else {
-                            OutlinedButton(onClick = { region = option }) { Text(option.label) }
+                            OutlinedButton(onClick = { region = option }, enabled = !saving) { Text(option.label) }
                         }
                     }
                 }
                 Text(
-                    "密码和 session 使用 Android Keystore 加密；卸载应用或清除数据后无法恢复。",
+                    if (existing != null && !sameIdentity) {
+                        "更改账号或区域后，不会沿用旧密码和会话，需要重新登录。"
+                    } else {
+                        "密码和会话加密保存在本机；卸载应用或清除数据后无法恢复。"
+                    },
                     color = Muted,
                     fontSize = 12.sp
                 )
+                if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error)
             }
         },
         confirmButton = {
@@ -560,25 +616,25 @@ private fun AccountEditorDialog(existing: Account?, onDismiss: () -> Unit, onSav
                     onSave(
                         base.copy(
                             identifier = identifier.trim(),
-                            password = password,
+                            password = password.ifEmpty { if (clearPassword) "" else storedPassword },
                             displayName = displayName.trim(),
                             region = region
                         )
                     )
                 },
-                enabled = identifier.isNotBlank()
-            ) { Text("保存") }
+                enabled = identifier.isNotBlank() && !saving
+            ) { Text(if (saving) "正在保存…" else "保存") }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
+        dismissButton = { TextButton(onClick = onDismiss, enabled = !saving) { Text("取消") } }
     )
 }
 
 @Composable
 private fun QrLoginDialog(qr: QrLoginState, onCancel: () -> Unit) {
     val bitmap = remember(qr.qrContent) {
-        runCatching {
-            BarcodeEncoder().encodeBitmap(qr.qrContent, BarcodeFormat.QR_CODE, 640, 640)
-        }.getOrNull()
+        qr.qrContent.takeIf { it.isNotBlank() }?.let { content ->
+            runCatching { BarcodeEncoder().encodeBitmap(content, BarcodeFormat.QR_CODE, 640, 640) }.getOrNull()
+        }
     }
     AlertDialog(
         onDismissRequest = onCancel,
@@ -589,20 +645,20 @@ private fun QrLoginDialog(qr: QrLoginState, onCancel: () -> Unit) {
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                if (bitmap != null) {
-                    Image(
+                when {
+                    qr.qrContent.isEmpty() || qr.saving -> CircularProgressIndicator()
+                    bitmap != null -> Image(
                         bitmap = bitmap.asImageBitmap(),
                         contentDescription = "雨课堂登录二维码",
                         modifier = Modifier.size(280.dp)
                     )
-                } else {
-                    Text("二维码生成失败", color = MaterialTheme.colorScheme.error)
+                    else -> Text("二维码生成失败", color = MaterialTheme.colorScheme.error)
                 }
                 Text(qr.status, color = Muted, fontSize = 13.sp)
-                Text("请确认扫码区域与账号区域一致", color = Muted, fontSize = 12.sp)
+                Text("请用对应账号扫码，将确认留在微信中完成。不要转发登录二维码。", color = Muted, fontSize = 12.sp)
             }
         },
-        confirmButton = { TextButton(onClick = onCancel) { Text("取消") } }
+        confirmButton = { TextButton(onClick = onCancel, enabled = !qr.saving) { Text("取消") } }
     )
 }
 

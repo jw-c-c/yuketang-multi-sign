@@ -34,6 +34,7 @@ class AccountRepository(context: Context) {
         put("region", account.region.name)
         put("identifier", account.identifier)
         put("displayName", account.displayName)
+        put("profileName", account.profileName)
         put("password", account.password)
         put("enabled", account.enabled)
         put("state", account.state.name)
@@ -42,7 +43,6 @@ class AccountRepository(context: Context) {
         put("session", JSONObject().apply {
             put("cookies", account.session.cookies)
             put("userId", account.session.userId)
-            put("auth", account.session.auth)
             put("savedAt", account.session.savedAt)
         })
     }
@@ -54,12 +54,12 @@ class AccountRepository(context: Context) {
             region = Region.fromName(json.optString("region")),
             identifier = json.optString("identifier"),
             displayName = json.optString("displayName"),
+            profileName = json.optString("profileName"),
             password = json.optString("password"),
             enabled = json.optBoolean("enabled", true),
             session = Session(
                 cookies = sessionJson.optString("cookies"),
                 userId = sessionJson.optString("userId"),
-                auth = sessionJson.optString("auth"),
                 savedAt = sessionJson.optLong("savedAt")
             ),
             state = runCatching { SessionState.valueOf(json.optString("state")) }
